@@ -1,0 +1,1235 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>视频 OCR 提取工具</title>
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", sans-serif;
+  font-size: 14px; color: #1a1a1a; background: #f5f5f4; min-height: 100vh;
+  display: flex; flex-direction: column;
+}
+
+/* ── Header ── */
+.header {
+  background: #fff; border-bottom: 1px solid #e5e5e4;
+  padding: 0 24px; height: 52px; flex-shrink: 0;
+  display: flex; align-items: center; gap: 10px; z-index: 10;
+}
+.header-icon {
+  width: 28px; height: 28px; background: #185FA5; border-radius: 6px;
+  display: flex; align-items: center; justify-content: center;
+}
+.header-icon svg { width: 16px; height: 16px; fill: #fff; }
+.header h1 { font-size: 15px; font-weight: 600; }
+.header-sub { font-size: 12px; color: #888; }
+
+/* ── Layout ── */
+.layout { display: flex; flex: 1; overflow: hidden; height: calc(100vh - 52px); }
+
+/* ── Sidebar ── */
+.sidebar {
+  width: 380px; min-width: 260px; max-width: 600px;
+  background: #fff; border-right: 1px solid #e5e5e4;
+  display: flex; flex-direction: column; flex-shrink: 0;
+  position: relative;
+}
+.sidebar-resizer {
+  position: absolute; right: -3px; top: 0; bottom: 0; width: 6px;
+  cursor: col-resize; z-index: 5; background: transparent;
+  transition: background 0.2s;
+}
+.sidebar-resizer:hover, .sidebar-resizer.active {
+  background: rgba(24, 95, 165, 0.2);
+}
+.sidebar-resizer.active {
+  background: rgba(24, 95, 165, 0.35);
+}
+.sidebar-header {
+  padding: 12px 16px 10px; border-bottom: 1px solid #f0f0ee;
+  display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;
+}
+.sidebar-title { font-size: 13px; font-weight: 600; color: #444; display: flex; align-items: center; gap: 6px; }
+.sidebar-title svg { width: 14px; height: 14px; fill: #185FA5; }
+
+/* 面包屑 */
+.breadcrumb {
+  padding: 8px 16px; background: #fafaf9; border-bottom: 1px solid #f0f0ee;
+  display: flex; flex-wrap: wrap; gap: 4px; align-items: center; flex-shrink: 0;
+  font-size: 12px; color: #888; min-height: 34px;
+}
+.bc-item { cursor: pointer; color: #185FA5; text-decoration: none; }
+.bc-item:hover { text-decoration: underline; }
+.bc-sep { color: #ccc; }
+.bc-current { color: #888; cursor: default; }
+
+/* 选择工具栏 */
+.select-bar {
+  padding: 8px 16px; border-bottom: 1px solid #f0f0ee;
+  display: flex; align-items: center; gap: 8px; flex-shrink: 0;
+  background: #fff;
+}
+.select-count { font-size: 12px; color: #888; flex: 1; }
+.link-btn {
+  background: none; border: none; cursor: pointer; color: #185FA5;
+  font-size: 12px; padding: 2px 4px; border-radius: 4px;
+}
+.link-btn:hover { background: #f0f6fd; }
+
+/* 文件列表 */
+.file-list { flex: 1; overflow-y: auto; }
+.file-item {
+  display: flex; align-items: center; gap: 8px;
+  padding: 7px 16px; cursor: pointer; user-select: none;
+  border-bottom: 1px solid #f8f8f7;
+  transition: background 0.1s;
+}
+.file-item:hover { background: #f5f5f4; }
+.file-item.selected { background: #E6F1FB; }
+.file-item input[type=checkbox] { flex-shrink: 0; cursor: pointer; accent-color: #185FA5; }
+.item-icon { width: 20px; height: 20px; flex-shrink: 0; display: flex; align-items: center; justify-content: center; }
+.item-icon svg { width: 18px; height: 18px; }
+.icon-dir { fill: #F5A623; }
+.icon-video { fill: #185FA5; }
+.item-info { flex: 1; min-width: 0; }
+.item-name { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.item-meta { font-size: 11px; color: #aaa; }
+.item-arrow { color: #ccc; font-size: 12px; }
+
+.file-list-empty { padding: 40px 20px; text-align: center; color: #aaa; font-size: 13px; }
+
+/* 操作栏 */
+.action-bar {
+  padding: 12px 16px; border-top: 1px solid #e5e5e4; flex-shrink: 0;
+  display: flex; flex-direction: column; gap: 10px; background: #fff;
+}
+.action-row { display: flex; gap: 8px; align-items: flex-end; }
+.field-sm { flex: 1; }
+.field-sm label { display: block; font-size: 11px; color: #888; margin-bottom: 4px; }
+.field-sm input {
+  width: 100%; padding: 6px 10px; border: 1px solid #e5e5e4; border-radius: 5px;
+  font-size: 13px; outline: none;
+}
+.field-sm input:focus { border-color: #185FA5; }
+.btn {
+  padding: 7px 16px; border: none; border-radius: 6px;
+  font-size: 13px; font-weight: 500; cursor: pointer; transition: opacity 0.15s; white-space: nowrap;
+}
+.btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.btn-primary { background: #185FA5; color: #fff; }
+.btn-primary:not(:disabled):hover { opacity: 0.85; }
+.btn-secondary { background: #f0f0ee; color: #444; border: 1px solid #e5e5e4; }
+.btn-secondary:not(:disabled):hover { background: #e8e8e6; }
+
+/* ── Main content ── */
+.content { flex: 1; overflow-y: auto; padding: 24px; display: flex; flex-direction: column; gap: 16px; }
+
+/* 上传区域 */
+.upload-card { background: #fff; border: 1px solid #e5e5e4; border-radius: 12px; padding: 24px; }
+.section-title { font-size: 13px; font-weight: 600; color: #666; margin-bottom: 14px; display: flex; align-items: center; gap: 6px; }
+.section-title svg { width: 14px; height: 14px; fill: #888; }
+.drop-zone {
+  border: 1.5px dashed #d0d0ce; border-radius: 8px; padding: 28px 20px;
+  text-align: center; cursor: pointer; transition: border-color 0.2s, background 0.2s; position: relative;
+}
+.drop-zone:hover, .drop-zone.drag-over { border-color: #185FA5; background: #f0f6fd; }
+.drop-zone input[type=file] { position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; height: 100%; }
+.drop-icon { width: 40px; height: 40px; margin: 0 auto 10px; background: #E6F1FB; border-radius: 50%; display: flex; align-items: center; justify-content: center; }
+.drop-icon svg { width: 20px; height: 20px; fill: #185FA5; }
+.drop-title { font-size: 14px; font-weight: 500; margin-bottom: 4px; }
+.drop-sub { font-size: 12px; color: #888; }
+.file-selected {
+  display: none; align-items: center; gap: 10px; margin-top: 12px;
+  padding: 10px 14px; background: #f5f5f4; border-radius: 7px;
+}
+.file-selected .fname { font-weight: 500; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.file-selected .fsize { color: #888; font-size: 12px; white-space: nowrap; }
+.upload-action { display: flex; gap: 8px; align-items: flex-end; margin-top: 14px; }
+
+/* 进度卡片 */
+.progress-card {
+  background: #fff; border: 1px solid #e5e5e4; border-radius: 12px; padding: 20px;
+  display: none;
+}
+.progress-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+.progress-title-row { display: flex; align-items: center; gap: 8px; font-weight: 500; font-size: 14px; }
+.progress-pct { font-size: 13px; color: #888; }
+.progress-bar-wrap { background: #f0f0ee; border-radius: 100px; height: 5px; overflow: hidden; margin-bottom: 14px; }
+.progress-bar { height: 100%; background: #185FA5; border-radius: 100px; width: 0; transition: width 0.4s ease; }
+.progress-bar.done { background: #3B6D11; }
+.progress-bar.error { background: #A32D2D; }
+.log-box {
+  background: #1a1a1a; border-radius: 6px; padding: 10px 12px;
+  max-height: 130px; overflow-y: auto;
+  font-family: "Consolas","SF Mono",monospace; font-size: 11.5px; color: #c8c8c8; line-height: 1.7;
+}
+.log-box .log-ok { color: #7dc96e; }
+.log-box .log-err { color: #e06c75; }
+
+/* 文件级进度 */
+.progress-summary {
+  font-size: 12px; color: #888; margin-bottom: 6px;
+  display: none;
+}
+.file-progress-list {
+  display: flex; flex-direction: column; gap: 3px;
+  margin-bottom: 10px; max-height: 200px; overflow-y: auto;
+}
+.file-progress-item {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 12px; padding: 4px 8px; border-radius: 5px;
+  background: #fafaf9;
+}
+.fpi-name {
+  flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  color: #444;
+}
+.fpi-status {
+  flex-shrink: 0; font-size: 11px; padding: 1px 6px; border-radius: 3px;
+  white-space: nowrap;
+}
+.fpi-status.ocr { background: #E6F1FB; color: #185FA5; }
+.fpi-status.done { background: #E8F5E9; color: #2E7D32; }
+.fpi-status.error { background: #FFEBEE; color: #C62828; }
+.fpi-status.retrying { background: #FFF3E0; color: #E65100; }
+.fpi-status.processing { background: #FFF8E1; color: #F57F17; }
+.fpi-status.pending { background: #F5F5F4; color: #999; }
+.fpi-bar-wrap {
+  width: 60px; height: 3px; background: #e5e5e4; border-radius: 100px;
+  overflow: hidden; flex-shrink: 0;
+}
+.fpi-bar {
+  height: 100%; background: #185FA5; border-radius: 100px; transition: width 0.3s ease;
+}
+.fpi-bar.done { background: #3B6D11; }
+.fpi-bar.error { background: #A32D2D; }
+.fpi-pct { font-size: 11px; color: #888; width: 30px; text-align: right; flex-shrink: 0; }
+
+/* 结果卡片 */
+.result-card { background: #fff; border: 1px solid #e5e5e4; border-radius: 12px; padding: 20px; display: none; }
+.result-header { display: flex; align-items: flex-start; justify-content: space-between; margin-bottom: 14px; flex-wrap: wrap; gap: 8px; flex-direction: column; }
+.result-title { font-size: 14px; font-weight: 500; }
+.result-meta { font-size: 12px; color: #888; }
+.download-btns { display: flex; gap: 6px; flex-wrap: wrap; }
+.btn-dl {
+  padding: 5px 12px; border: 1px solid #e5e5e4; border-radius: 5px;
+  background: #fff; font-size: 12px; font-weight: 500; cursor: pointer;
+  color: #444; text-decoration: none; display: inline-block; transition: background 0.15s, border-color 0.15s;
+}
+.btn-dl:hover { background: #f0f6fd; border-color: #185FA5; color: #185FA5; }
+.btn-dl-excel { background: #E8F5E9; border-color: #4CAF50; color: #2E7D32; font-weight: 600; }
+.btn-dl-excel:hover { background: #C8E6C9; border-color: #388E3C; color: #1B5E20; }
+.result-list {
+  list-style: none; border: 1px solid #e5e5e4; border-radius: 7px;
+  overflow: hidden; max-height: 420px; overflow-y: auto;
+}
+.result-list li { padding: 10px 14px; border-bottom: 1px solid #f0f0ee; display: flex; gap: 10px; align-items: flex-start; line-height: 1.6; }
+.result-list li:last-child { border-bottom: none; }
+.result-list li:nth-child(even) { background: #fafaf9; }
+.idx { font-size: 11px; color: #aaa; min-width: 26px; padding-top: 2px; }
+.text-content { flex: 1; word-break: break-all; font-size: 13px; }
+.empty-state { text-align: center; padding: 32px; color: #aaa; font-size: 13px; }
+
+/* Status badge */
+.status-badge { display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; border-radius: 100px; font-size: 12px; font-weight: 500; }
+.badge-processing { background: #E6F1FB; color: #185FA5; }
+.badge-done { background: #EAF3DE; color: #3B6D11; }
+.badge-error { background: #FCEBEB; color: #A32D2D; }
+.dot { width: 6px; height: 6px; border-radius: 50%; }
+.dot-processing { background: #185FA5; animation: pulse 1.2s infinite; }
+.dot-done { background: #3B6D11; }
+.dot-error { background: #A32D2D; }
+@keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.4} }
+
+/* 分隔线 */
+.divider { border: none; border-top: 1px solid #f0f0ee; margin: 4px 0; }
+
+/* 选中文件提示 */
+.selected-summary {
+  background: #E6F1FB; border-radius: 7px; padding: 8px 12px;
+  font-size: 12px; color: #185FA5; display: none; align-items: center; gap: 6px;
+}
+.selected-summary svg { width: 14px; height: 14px; fill: #185FA5; flex-shrink: 0; }
+
+/* 脚本参数区 */
+.script-params {
+  margin-top: 8px; padding: 10px 12px; background: #fafaf9;
+  border: 1px solid #f0f0ee; border-radius: 7px;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.script-params .sp-row {
+  display: flex; align-items: center; gap: 8px;
+}
+.script-params .sp-label {
+  font-size: 12px; color: #666; min-width: 110px; white-space: nowrap;
+}
+.script-params .sp-help {
+  font-size: 11px; color: #aaa; margin-left: auto; max-width: 200px;
+}
+.script-params input[type=number],
+.script-params select {
+  padding: 4px 8px; border: 1px solid #e5e5e4; border-radius: 4px;
+  font-size: 12px; width: 80px; outline: none;
+}
+.script-params input[type=number]:focus,
+.script-params select:focus { border-color: #185FA5; }
+.script-params .sp-toggle {
+  position: relative; width: 36px; height: 20px;
+  background: #e5e5e4; border-radius: 10px; cursor: pointer; transition: background 0.2s;
+}
+.script-params .sp-toggle.active { background: #185FA5; }
+.script-params .sp-toggle::after {
+  content: ''; position: absolute; top: 2px; left: 2px;
+  width: 16px; height: 16px; background: #fff; border-radius: 50%;
+  transition: transform 0.2s;
+}
+.script-params .sp-toggle.active::after { transform: translateX(16px); }
+.script-desc {
+  font-size: 11px; color: #888; margin-top: 2px; padding: 4px 0;
+}
+/* ── 硬件加速面板 ── */
+.hw-panel {
+  margin-top: 8px; padding: 10px 12px; background: #f5f8ff;
+  border: 1px solid #d0e0f8; border-radius: 7px;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.hw-row {
+  display: flex; align-items: center; gap: 8px; font-size: 12px; color: #555;
+}
+.hw-row label { min-width: 110px; white-space: nowrap; }
+.hw-row .sp-toggle { flex-shrink: 0; }
+.hw-row .hw-sub { color: #aaa; font-size: 11px; margin-left: auto; }
+.hw-status {
+  margin-top: 2px; font-size: 11px; padding: 4px 8px; border-radius: 4px;
+  display: none;
+}
+.hw-status.ok { background: #EAF3DE; color: #3B6D11; display: block; }
+.hw-status.fail { background: #FFF3CD; color: #856404; display: block; }
+/* ── 结果：成功/失败分组 ── */
+.result-section-title {
+  font-size: 12px; font-weight: 600; color: #666; text-transform: uppercase;
+  letter-spacing: 0.05em; margin: 12px 0 6px; padding-bottom: 4px;
+  border-bottom: 1px solid #f0f0ee;
+}
+.result-success-list { display: flex; flex-direction: column; gap: 6px; }
+.result-file-row {
+  display: flex; align-items: center; gap: 8px; padding: 8px 10px;
+  background: #fafaf9; border: 1px solid #e8e8e6; border-radius: 6px;
+}
+.result-file-name { flex: 1; font-size: 13px; color: #333; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.result-file-count { font-size: 11px; color: #888; flex-shrink: 0; }
+.result-fail-list { display: flex; flex-direction: column; gap: 6px; }
+.result-fail-row {
+  display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px;
+  background: #fff8f8; border: 1px solid #f5d0d0; border-radius: 6px;
+}
+.result-fail-name { flex: 1; font-size: 13px; color: #A32D2D; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.result-fail-err { font-size: 11px; color: #c0392b; margin-top: 2px; }
+.error-folder-tip {
+  margin-top: 8px; padding: 10px 12px; background: #FFF3CD; border: 1px solid #FFE082;
+  border-radius: 6px; font-size: 12px; color: #856404; display: none;
+}
+.error-folder-tip .tip-path { font-family: monospace; font-size: 11px; word-break: break-all; margin-top: 4px; color: #555; }
+.result-dir-tip {
+  margin-top: 8px; padding: 8px 12px; background: #f0f6fd; border: 1px solid #c7ddf8;
+  border-radius: 6px; font-size: 12px; color: #185FA5;
+}
+.result-dir-tip .tip-path { font-family: monospace; font-size: 11px; word-break: break-all; margin-top: 3px; color: #555; }
+.hw-badge {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px;
+  border-radius: 100px; font-size: 11px; font-weight: 600; margin-left: 8px;
+}
+.hw-badge.gpu { background: #E8F5E9; color: #2E7D32; }
+.hw-badge.cpu { background: #f0f0ee; color: #888; }
+</style>
+</head>
+<body>
+
+<header class="header">
+  <div class="header-icon">
+    <svg viewBox="0 0 24 24"><path d="M17 3H7c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h10c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-5 14H8v-2h4v2zm4-4H8v-2h8v2zm0-4H8V7h8v2z"/></svg>
+  </div>
+  <h1>视频 OCR 提取工具</h1>
+  <span class="header-sub" style="margin-left:6px">— 抽帧识别文字，自动去重整理</span>
+</header>
+
+<div class="layout">
+
+  <!-- ── 左侧文件浏览器 ── -->
+  <aside class="sidebar" id="sidebar">
+    <div class="sidebar-resizer" id="sidebarResizer"></div>
+    <div class="sidebar-header">
+      <span class="sidebar-title">
+        <svg viewBox="0 0 24 24"><path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/></svg>
+        本地文件 (input/)
+      </span>
+      <button class="link-btn" onclick="loadFiles('')" title="刷新">↻ 刷新</button>
+    </div>
+
+    <div class="breadcrumb" id="breadcrumb">
+      <span class="bc-current">input</span>
+    </div>
+
+    <div class="select-bar">
+      <span class="select-count" id="selectCount">共 0 个视频</span>
+      <button class="link-btn" onclick="selectAll()">全选</button>
+      <button class="link-btn" onclick="selectNone()">取消</button>
+    </div>
+
+    <div class="file-list" id="fileList">
+      <div class="file-list-empty">正在加载...</div>
+    </div>
+
+    <div class="action-bar">
+      <div class="selected-summary" id="selectedSummary">
+        <svg viewBox="0 0 24 24"><path d="M18 4l2 4H4L6 4h12zm0 14H6c-1.1 0-2-.9-2-2V9h16v7c0 1.1-.9 2-2 2z"/></svg>
+        <span id="selectedSummaryText">已选 0 个文件</span>
+      </div>
+      <div class="action-row">
+        <div class="field-sm">
+          <label>抽帧间隔（秒）</label>
+          <input type="number" id="localInterval" value="1" min="0.5" max="10" step="0.5">
+        </div>
+        <div class="field-sm">
+          <label>去重阈值</label>
+          <input type="number" id="localThreshold" value="0.85" min="0.5" max="1" step="0.05">
+        </div>
+      </div>
+      <div class="action-row">
+        <div class="field-sm" style="flex:1">
+          <label>后处理脚本（可选）</label>
+          <select id="localScript" onchange="onScriptChange('local')" style="width:100%;padding:6px 10px;border:1px solid #e5e5e4;border-radius:5px;font-size:13px;outline:none;">
+            <option value="">不使用</option>
+          </select>
+        </div>
+      </div>
+      <div id="localScriptParams" class="script-params" style="display:none"></div>
+
+      <!-- 硬件加速面板 -->
+      <div class="hw-panel" id="hwPanel">
+        <div class="hw-row">
+          <label>硬件加速（GPU）</label>
+          <div class="sp-toggle" id="hwToggle" onclick="onHwToggle()" data-key="use_gpu"></div>
+          <span class="hw-sub">需要 NVIDIA GPU + CUDA</span>
+        </div>
+        <div id="hwAdvanced" style="display:none; display:flex; flex-direction:column; gap:6px;">
+          <div class="hw-row" id="hwBatchRow" style="display:none">
+            <label>批量推理（方案B）</label>
+            <div class="sp-toggle" id="hwBatchToggle" onclick="onHwBatchToggle()"></div>
+            <span class="hw-sub">单进程 GPU 批量，更高显存利用率</span>
+          </div>
+          <div class="hw-row" id="hwWorkersRow">
+            <label>并发进程数</label>
+            <input type="number" id="hwMaxWorkers" value="2" min="1" max="8"
+              style="width:60px;padding:4px 8px;border:1px solid #e5e5e4;border-radius:4px;font-size:12px;outline:none;">
+            <span class="hw-sub">方案A（多进程）生效</span>
+          </div>
+        </div>
+        <div class="hw-status" id="hwStatus"></div>
+      </div>
+
+      <button class="btn btn-primary" id="localStartBtn" disabled onclick="startLocal()">识别选中文件</button>
+    </div>
+  </aside>
+
+  <!-- ── 右侧主内容 ── -->
+  <main class="content">
+
+    <!-- 上传卡片 -->
+    <div class="upload-card" id="uploadCard">
+      <div class="section-title">
+        <svg viewBox="0 0 24 24"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg>
+        上传视频文件
+      </div>
+      <div class="drop-zone" id="dropZone">
+        <input type="file" id="fileInput" accept="video/*,.mkv,.ts,.m4v">
+        <div class="drop-icon">
+          <svg viewBox="0 0 24 24"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg>
+        </div>
+        <div class="drop-title">点击或拖拽视频文件到此处</div>
+        <div class="drop-sub">MP4 / AVI / MOV / MKV / FLV / WMV / WebM / TS / M4V</div>
+      </div>
+      <div class="file-selected" id="fileSelected">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="#185FA5"><path d="M18 4l2 4H4L6 4h12zm0 14H6c-1.1 0-2-.9-2-2V9h16v7c0 1.1-.9 2-2 2z"/></svg>
+        <span class="fname" id="fileName">—</span>
+        <span class="fsize" id="fileSize">—</span>
+      </div>
+      <div class="upload-action">
+        <div class="field-sm">
+          <label>抽帧间隔（秒）</label>
+          <input type="number" id="frameInterval" value="1" min="0.5" max="10" step="0.5">
+        </div>
+        <div class="field-sm">
+          <label>去重阈值（0~1）</label>
+          <input type="number" id="dedupThreshold" value="0.85" min="0.5" max="1" step="0.05">
+        </div>
+        <button class="btn btn-primary" id="startBtn" disabled onclick="startUpload()">开始提取</button>
+      </div>
+      <div style="margin-top:10px">
+        <div class="field-sm" style="flex:1">
+          <label>后处理脚本（可选）</label>
+          <select id="uploadScript" onchange="onScriptChange('upload')" style="width:100%;padding:6px 10px;border:1px solid #e5e5e4;border-radius:5px;font-size:13px;outline:none;">
+            <option value="">不使用</option>
+          </select>
+        </div>
+      </div>
+      <div id="uploadScriptParams" class="script-params" style="display:none"></div>
+    </div>
+
+    <!-- 进度卡片 -->
+    <div class="progress-card" id="progressCard">
+      <div class="progress-header">
+        <div class="progress-title-row">
+          处理进度
+          <span class="status-badge badge-processing" id="statusBadge">
+            <span class="dot dot-processing" id="statusDot"></span>
+            <span id="statusText">处理中</span>
+          </span>
+        </div>
+        <span class="progress-pct" id="progressPct">0%</span>
+      </div>
+      <div class="progress-bar-wrap">
+        <div class="progress-bar" id="progressBar"></div>
+      </div>
+      <div class="progress-summary" id="progressSummary"></div>
+      <div class="file-progress-list" id="fileProgressList"></div>
+      <div class="log-box" id="logBox"></div>
+      <div style="margin-top:10px;display:flex;gap:8px;justify-content:flex-end">
+        <button class="btn btn-secondary" onclick="resetAll()">重新开始</button>
+      </div>
+    </div>
+
+    <!-- 结果卡片 -->
+    <div class="result-card" id="resultCard">
+      <div class="result-header">
+        <div>
+          <div class="result-title">提取结果</div>
+          <div class="result-meta" id="resultMeta">—</div>
+        </div>
+        <div class="download-btns" id="downloadBtns"></div>
+      </div>
+      <ul class="result-list" id="resultList">
+        <li class="empty-state">暂无结果</li>
+      </ul>
+    </div>
+
+  </main>
+</div>
+
+<script>
+// ══════════════════════════ 状态 ══════════════════════════
+let currentTaskId = null;
+let pollTimer = null;
+let selectedFile = null;
+let currentPath = '';
+let fileItems = [];      // 当前目录文件列表 {name, path, type, size, video_count}
+let selectedPaths = new Set(); // 已勾选的文件/目录相对路径
+let availableScripts = [];  // 后处理脚本列表
+
+// ══════════════════════════ 初始化 ══════════════════════════
+loadFiles('');
+loadScripts();
+checkGpuStatus();
+
+// ══════════════════════════ 硬件加速控制 ══════════════════════════
+function onHwToggle() {
+  const toggle = document.getElementById('hwToggle');
+  toggle.classList.toggle('active');
+  const on = toggle.classList.contains('active');
+  const adv = document.getElementById('hwAdvanced');
+  adv.style.display = on ? 'flex' : 'none';
+  if (on) checkGpuStatus();
+}
+
+function onHwBatchToggle() {
+  const t = document.getElementById('hwBatchToggle');
+  t.classList.toggle('active');
+  const batchOn = t.classList.contains('active');
+  document.getElementById('hwWorkersRow').style.display = batchOn ? 'none' : 'flex';
+}
+
+async function checkGpuStatus() {
+  const statusEl = document.getElementById('hwStatus');
+  statusEl.className = 'hw-status';
+  statusEl.textContent = '正在检测 GPU...';
+  statusEl.style.display = 'block';
+  try {
+    const res = await fetch('/gpu-info');
+    const info = await res.json();
+    if (info.available) {
+      statusEl.className = 'hw-status ok';
+      statusEl.textContent = `GPU 可用: ${info.name || 'GPU'}  cuDNN: ${info.cudnn ? '已安装' : '未检测到'}`;
+      // GPU 可用时自动开启硬件加速开关
+      const toggle = document.getElementById('hwToggle');
+      if (!toggle.classList.contains('active')) {
+        toggle.classList.add('active');
+      }
+      document.getElementById('hwAdvanced').style.display = 'flex';
+      document.getElementById('hwBatchRow').style.display = 'flex';
+    } else {
+      statusEl.className = 'hw-status fail';
+      statusEl.textContent = `GPU 不可用: ${info.reason || '未知'}，处理时将自动回退到 CPU`;
+    }
+  } catch (e) {
+    statusEl.className = 'hw-status fail';
+    statusEl.textContent = '检测失败，将使用 CPU 处理';
+  }
+}
+
+// ══════════════════════════ 侧边栏拖拽调整宽度 ══════════════════════════
+(function() {
+  const sidebar = document.getElementById('sidebar');
+  const resizer = document.getElementById('sidebarResizer');
+  let isResizing = false;
+
+  resizer.addEventListener('mousedown', function(e) {
+    isResizing = true;
+    resizer.classList.add('active');
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    e.preventDefault();
+  });
+
+  document.addEventListener('mousemove', function(e) {
+    if (!isResizing) return;
+    const newWidth = Math.min(Math.max(e.clientX, 260), 600);
+    sidebar.style.width = newWidth + 'px';
+  });
+
+  document.addEventListener('mouseup', function() {
+    if (!isResizing) return;
+    isResizing = false;
+    resizer.classList.remove('active');
+    document.body.style.cursor = '';
+    document.body.style.userSelect = '';
+  });
+})();
+
+// ══════════════════════════ 文件浏览器 ══════════════════════════
+async function loadFiles(path) {
+  currentPath = path;
+  selectedPaths.clear();
+  updateSelectedSummary();
+
+  const list = document.getElementById('fileList');
+  list.innerHTML = '<div class="file-list-empty">加载中...</div>';
+
+  try {
+    const res = await fetch('/files?path=' + encodeURIComponent(path));
+    if (!res.ok) throw new Error(await res.text());
+    const data = await res.json();
+
+    renderBreadcrumb(data.breadcrumb);
+    renderFileList(data.dirs, data.files);
+  } catch (e) {
+    list.innerHTML = `<div class="file-list-empty" style="color:#e06c75">加载失败: ${e.message}</div>`;
+  }
+}
+
+function renderBreadcrumb(items) {
+  const bc = document.getElementById('breadcrumb');
+  bc.innerHTML = '';
+  items.forEach((item, i) => {
+    if (i === items.length - 1) {
+      const span = document.createElement('span');
+      span.className = 'bc-current';
+      span.textContent = item.name;
+      bc.appendChild(span);
+    } else {
+      const a = document.createElement('span');
+      a.className = 'bc-item';
+      a.textContent = item.name;
+      a.onclick = () => loadFiles(item.path);
+      bc.appendChild(a);
+      const sep = document.createElement('span');
+      sep.className = 'bc-sep';
+      sep.textContent = ' / ';
+      bc.appendChild(sep);
+    }
+  });
+}
+
+function renderFileList(dirs, files) {
+  fileItems = [...dirs, ...files];
+  const list = document.getElementById('fileList');
+  list.innerHTML = '';
+
+  const videoCount = files.length;
+  document.getElementById('selectCount').textContent =
+    `${dirs.length} 个文件夹，${videoCount} 个视频`;
+
+  if (dirs.length === 0 && files.length === 0) {
+    list.innerHTML = '<div class="file-list-empty">此目录为空<br><small>请将视频文件放入 input/ 目录</small></div>';
+    return;
+  }
+
+  // 上级目录
+  if (currentPath) {
+    const up = document.createElement('div');
+    up.className = 'file-item';
+    up.innerHTML = `
+      <div class="item-icon"><svg viewBox="0 0 24 24" class="icon-dir"><path d="M20 6h-8l-2-2H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2z"/></svg></div>
+      <div class="item-info"><div class="item-name">.. 上级目录</div></div>`;
+    up.onclick = () => {
+      const parts = currentPath.split('/');
+      parts.pop();
+      loadFiles(parts.join('/'));
+    };
+    list.appendChild(up);
+  }
+
+  // 目录
+  dirs.forEach(d => {
+    const el = document.createElement('div');
+    el.className = 'file-item';
+    el.dataset.path = d.path;
+    el.dataset.type = 'dir';
+    el.innerHTML = `
+      <input type="checkbox" onclick="event.stopPropagation(); toggleSelect('${d.path}', 'dir', this)">
+      <div class="item-icon"><svg viewBox="0 0 24 24" class="icon-dir"><path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/></svg></div>
+      <div class="item-info">
+        <div class="item-name">${escapeHtml(d.name)}</div>
+        <div class="item-meta">${d.video_count} 个视频</div>
+      </div>
+      <span class="item-arrow">›</span>`;
+    // 点击行体进入目录（不点 checkbox）
+    el.addEventListener('click', e => {
+      if (e.target.type === 'checkbox') return;
+      loadFiles(d.path);
+    });
+    list.appendChild(el);
+  });
+
+  // 文件
+  files.forEach(f => {
+    const el = document.createElement('div');
+    el.className = 'file-item';
+    el.dataset.path = f.path;
+    el.dataset.type = 'file';
+    el.innerHTML = `
+      <input type="checkbox" onclick="event.stopPropagation(); toggleSelect('${f.path}', 'file', this)">
+      <div class="item-icon"><svg viewBox="0 0 24 24" class="icon-video"><path d="M18 4l2 4H4L6 4h12zm0 14H6c-1.1 0-2-.9-2-2V9h16v7c0 1.1-.9 2-2 2z"/></svg></div>
+      <div class="item-info">
+        <div class="item-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</div>
+        <div class="item-meta">${formatBytes(f.size)}</div>
+      </div>`;
+    el.addEventListener('click', e => {
+      if (e.target.type === 'checkbox') return;
+      const cb = el.querySelector('input[type=checkbox]');
+      cb.checked = !cb.checked;
+      toggleSelect(f.path, 'file', cb);
+    });
+    list.appendChild(el);
+  });
+}
+
+function toggleSelect(path, type, checkbox) {
+  if (checkbox.checked) {
+    selectedPaths.add(path);
+  } else {
+    selectedPaths.delete(path);
+  }
+  const el = checkbox.closest('.file-item');
+  if (el) el.classList.toggle('selected', checkbox.checked);
+  updateSelectedSummary();
+}
+
+function selectAll() {
+  document.querySelectorAll('.file-item input[type=checkbox]').forEach(cb => {
+    cb.checked = true;
+    const path = cb.closest('.file-item').dataset.path;
+    if (path) selectedPaths.add(path);
+    cb.closest('.file-item').classList.add('selected');
+  });
+  updateSelectedSummary();
+}
+
+function selectNone() {
+  document.querySelectorAll('.file-item input[type=checkbox]').forEach(cb => {
+    cb.checked = false;
+    cb.closest('.file-item').classList.remove('selected');
+  });
+  selectedPaths.clear();
+  updateSelectedSummary();
+}
+
+function updateSelectedSummary() {
+  const n = selectedPaths.size;
+  const summary = document.getElementById('selectedSummary');
+  const btn = document.getElementById('localStartBtn');
+  if (n > 0) {
+    summary.style.display = 'flex';
+    document.getElementById('selectedSummaryText').textContent = `已选 ${n} 项（文件或文件夹）`;
+    btn.disabled = false;
+  } else {
+    summary.style.display = 'none';
+    btn.disabled = true;
+  }
+}
+
+// ══════════════════════════ 后处理脚本 ══════════════════════════
+async function loadScripts() {
+  try {
+    const res = await fetch('/scripts');
+    if (!res.ok) return;
+    const data = await res.json();
+    availableScripts = data.scripts || [];
+    // 填充两个下拉框
+    ['localScript', 'uploadScript'].forEach(selId => {
+      const sel = document.getElementById(selId);
+      // 保留第一个"不使用"选项
+      while (sel.options.length > 1) sel.remove(1);
+      availableScripts.forEach(s => {
+        const opt = document.createElement('option');
+        opt.value = s.id;
+        opt.textContent = s.name;
+        sel.appendChild(opt);
+      });
+    });
+  } catch (e) { console.error('加载脚本列表失败', e); }
+}
+
+function onScriptChange(prefix) {
+  const sel = document.getElementById(prefix + 'Script');
+  const container = document.getElementById(prefix + 'ScriptParams');
+  const scriptId = sel.value;
+
+  if (!scriptId) {
+    container.style.display = 'none';
+    container.innerHTML = '';
+    return;
+  }
+
+  const script = availableScripts.find(s => s.id === scriptId);
+  if (!script || !script.params || script.params.length === 0) {
+    container.style.display = 'none';
+    container.innerHTML = '';
+    // 显示描述
+    container.style.display = 'block';
+    container.innerHTML = `<div class="script-desc">${escapeHtml(script.description)}</div>`;
+    return;
+  }
+
+  container.style.display = 'block';
+  let html = `<div class="script-desc">${escapeHtml(script.description)}</div>`;
+  script.params.forEach(p => {
+    if (p.type === 'bool') {
+      html += `<div class="sp-row">
+        <span class="sp-label">${escapeHtml(p.label)}</span>
+        <div class="sp-toggle ${p.default ? 'active' : ''}" id="sp_${prefix}_${p.key}"
+             onclick="this.classList.toggle('active')" data-key="${p.key}" data-type="bool"></div>
+        <span class="sp-help">${escapeHtml(p.help || '')}</span>
+      </div>`;
+    } else if (p.type === 'select' && p.options) {
+      const optionsHtml = p.options.map((opt, i) => {
+        const selected = (typeof p.default === 'string' && p.default === opt) ? ' selected' : '';
+        return `<option value="${escapeHtml(opt)}"${selected}>${escapeHtml(opt)}</option>`;
+      }).join('');
+      html += `<div class="sp-row">
+        <span class="sp-label">${escapeHtml(p.label)}</span>
+        <select id="sp_${prefix}_${p.key}" data-key="${p.key}" data-type="select"
+                style="padding:4px 8px;border:1px solid #e5e5e4;border-radius:4px;font-size:12px;outline:none;">
+          ${optionsHtml}
+        </select>
+        <span class="sp-help">${escapeHtml(p.help || '')}</span>
+      </div>`;
+    } else {
+      html += `<div class="sp-row">
+        <span class="sp-label">${escapeHtml(p.label)}</span>
+        <input type="number" id="sp_${prefix}_${p.key}" data-key="${p.key}" data-type="${p.type}"
+               value="${p.default}" min="${p.min !== undefined ? p.min : ''}" max="${p.max !== undefined ? p.max : ''}"
+               step="${p.step || 1}">
+        <span class="sp-help">${escapeHtml(p.help || '')}</span>
+      </div>`;
+    }
+  });
+  container.innerHTML = html;
+}
+
+function getScriptParams(prefix) {
+  const sel = document.getElementById(prefix + 'Script');
+  const scriptId = sel.value;
+  if (!scriptId) return { script_id: '', script_params: {} };
+
+  const script = availableScripts.find(s => s.id === scriptId);
+  const params = {};
+  if (script && script.params) {
+    script.params.forEach(p => {
+      const el = document.getElementById(`sp_${prefix}_${p.key}`);
+      if (!el) return;
+      if (p.type === 'bool') {
+        params[p.key] = el.classList.contains('active');
+      } else if (p.type === 'int') {
+        params[p.key] = parseInt(el.value) || p.default;
+      } else if (p.type === 'select') {
+        params[p.key] = el.value;
+      } else {
+        params[p.key] = parseFloat(el.value) || p.default;
+      }
+    });
+  }
+  return { script_id: scriptId, script_params: params };
+}
+
+// ══════════════════════════ 本地文件处理 ══════════════════════════
+async function startLocal() {
+  if (selectedPaths.size === 0) return;
+
+  const interval = parseFloat(document.getElementById('localInterval').value) || 1;
+  const threshold = parseFloat(document.getElementById('localThreshold').value) || 0.85;
+  const { script_id, script_params } = getScriptParams('local');
+  const paths = [...selectedPaths];
+
+  // 读取硬件加速设置
+  const use_gpu = document.getElementById('hwToggle').classList.contains('active');
+  const use_batch = document.getElementById('hwBatchToggle').classList.contains('active');
+  const max_workers = parseInt(document.getElementById('hwMaxWorkers').value) || 2;
+
+  document.getElementById('localStartBtn').disabled = true;
+  showProgress();
+  resetResultCard();
+
+  try {
+    const res = await fetch('/process-local', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths, interval, threshold, script_id, script_params, use_gpu, use_batch, max_workers })
+    });
+    if (!res.ok) throw new Error(await res.text());
+    const data = await res.json();
+    currentTaskId = data.task_id;
+    addLog(`已提交 ${data.file_count} 个视频文件，任务ID: ${currentTaskId.slice(0,8)}...`, 'ok');
+    pollTimer = setInterval(pollStatus, 800);
+  } catch (e) {
+    addLog(`启动失败: ${e.message}`, 'err');
+    document.getElementById('localStartBtn').disabled = false;
+  }
+}
+
+// ══════════════════════════ 上传处理 ══════════════════════════
+document.getElementById('fileInput').addEventListener('change', e => {
+  const f = e.target.files[0]; if (f) selectFile(f);
+});
+const dz = document.getElementById('dropZone');
+dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('drag-over'); });
+dz.addEventListener('dragleave', () => dz.classList.remove('drag-over'));
+dz.addEventListener('drop', e => {
+  e.preventDefault(); dz.classList.remove('drag-over');
+  const f = e.dataTransfer.files[0]; if (f) selectFile(f);
+});
+
+function selectFile(file) {
+  selectedFile = file;
+  document.getElementById('fileName').textContent = file.name;
+  document.getElementById('fileSize').textContent = formatBytes(file.size);
+  document.getElementById('fileSelected').style.display = 'flex';
+  document.getElementById('startBtn').disabled = false;
+}
+
+async function startUpload() {
+  if (!selectedFile) return;
+  const interval = parseFloat(document.getElementById('frameInterval').value) || 1;
+  const threshold = parseFloat(document.getElementById('dedupThreshold').value) || 0.85;
+
+  document.getElementById('startBtn').disabled = true;
+  showProgress();
+  resetResultCard();
+  addLog('正在上传视频...', '');
+
+  const formData = new FormData();
+  formData.append('file', selectedFile);
+  let uploadRes;
+  try {
+    const res = await fetch('/upload', { method: 'POST', body: formData });
+    if (!res.ok) throw new Error(await res.text());
+    uploadRes = await res.json();
+  } catch (e) {
+    addLog(`上传失败: ${e.message}`, 'err');
+    document.getElementById('startBtn').disabled = false;
+    return;
+  }
+
+  currentTaskId = uploadRes.task_id;
+  addLog(`上传成功，任务 ${currentTaskId.slice(0,8)}...`, 'ok');
+  const { script_id, script_params } = getScriptParams('upload');
+  let procUrl = `/process/${currentTaskId}?interval=${interval}&threshold=${threshold}`;
+  if (script_id) {
+    procUrl += `&script_id=${encodeURIComponent(script_id)}&script_params=${encodeURIComponent(JSON.stringify(script_params))}`;
+  }
+  const procRes = await fetch(procUrl);
+  if (!procRes.ok) { addLog('启动处理失败', 'err'); return; }
+  pollTimer = setInterval(pollStatus, 800);
+}
+
+// ══════════════════════════ 轮询 ══════════════════════════
+function showProgress() {
+  document.getElementById('progressCard').style.display = 'block';
+  document.getElementById('progressBar').style.width = '0%';
+  document.getElementById('progressBar').className = 'progress-bar';
+  document.getElementById('progressPct').textContent = '0%';
+  document.getElementById('progressSummary').style.display = 'none';
+  document.getElementById('progressSummary').textContent = '';
+  document.getElementById('fileProgressList').innerHTML = '';
+  document.getElementById('logBox').innerHTML = '';
+  setStatusBadge('processing', '处理中');
+  document.getElementById('progressCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function resetResultCard() {
+  document.getElementById('resultCard').style.display = 'none';
+}
+
+async function pollStatus() {
+  if (!currentTaskId) return;
+  try {
+    const res = await fetch(`/status/${currentTaskId}`);
+    const data = await res.json();
+
+    // ── 日志 ──
+    const logBox = document.getElementById('logBox');
+    logBox.innerHTML = '';
+    (data.logs || []).forEach(l => {
+      const cls = l.includes('完成') || l.includes('成功') || l.includes('就绪') ? 'ok'
+                : l.includes('出错') || l.includes('失败') || l.includes('错误') ? 'err' : '';
+      const div = document.createElement('div');
+      if (cls) div.className = `log-${cls}`;
+      div.textContent = '> ' + l;
+      logBox.appendChild(div);
+    });
+    logBox.scrollTop = logBox.scrollHeight;
+
+    // ── 进度条 ──
+    const total = data.total || 1;
+    const pct = data.status === 'done' ? 100 : Math.min(99, Math.round((data.progress / total) * 100));
+    document.getElementById('progressBar').style.width = pct + '%';
+    document.getElementById('progressPct').textContent = pct + '%';
+
+    // ── 文件级进度 ──
+    const summary = document.getElementById('progressSummary');
+    const filesDone = data.files_done || 0;
+    const filesTotal = data.files_total || 0;
+    if (filesTotal > 0) {
+      summary.style.display = 'block';
+      summary.textContent = `文件进度：${filesDone} / ${filesTotal} 已完成，帧进度：${data.progress || 0} / ${data.total || '?'} 帧`;
+    }
+
+    const fpList = document.getElementById('fileProgressList');
+    fpList.innerHTML = '';
+    (data.file_progress || []).forEach(fp => {
+      const item = document.createElement('div');
+      item.className = 'file-progress-item';
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'fpi-name';
+      nameEl.textContent = fp.filename;
+      nameEl.title = fp.filename;
+      item.appendChild(nameEl);
+
+      // 帧进度条
+      if (fp.total_frames) {
+        const barWrap = document.createElement('span');
+        barWrap.className = 'fpi-bar-wrap';
+        const bar = document.createElement('span');
+        const framePct = Math.round((fp.frames_done / fp.total_frames) * 100);
+        bar.className = 'fpi-bar' + (fp.status === 'done' ? ' done' : fp.status === 'error' ? ' error' : '');
+        bar.style.width = framePct + '%';
+        barWrap.appendChild(bar);
+        item.appendChild(barWrap);
+
+        const pctEl = document.createElement('span');
+        pctEl.className = 'fpi-pct';
+        pctEl.textContent = framePct + '%';
+        item.appendChild(pctEl);
+      }
+
+      // 状态标签
+      const statusEl = document.createElement('span');
+      statusEl.className = 'fpi-status ' + fp.status;
+      const statusText = {
+        'processing': '准备中',
+        'ocr': '识别中',
+        'done': '完成',
+        'error': '失败',
+        'retrying': '重试中',
+        'pending': '等待'
+      }[fp.status] || fp.status;
+      statusEl.textContent = fp.attempt ? `${statusText}#${fp.attempt}` : statusText;
+      item.appendChild(statusEl);
+
+      fpList.appendChild(item);
+    });
+
+    if (data.status === 'done') {
+      clearInterval(pollTimer);
+      setStatusBadge('done', '完成');
+      document.getElementById('progressBar').classList.add('done');
+      document.getElementById('progressBar').style.width = '100%';
+      document.getElementById('progressPct').textContent = '100%';
+      showResult(data.result);
+    } else if (data.status === 'error') {
+      clearInterval(pollTimer);
+      setStatusBadge('error', '出错');
+      document.getElementById('progressBar').classList.add('error');
+    }
+  } catch (e) { console.error(e); }
+}
+
+function setStatusBadge(type, text) {
+  document.getElementById('statusBadge').className = `status-badge badge-${type}`;
+  document.getElementById('statusDot').className = `dot dot-${type}`;
+  document.getElementById('statusText').textContent = text;
+}
+
+function addLog(msg, cls) {
+  const logBox = document.getElementById('logBox');
+  const el = document.createElement('div');
+  if (cls) el.className = `log-${cls}`;
+  el.textContent = '> ' + msg;
+  logBox.appendChild(el);
+  logBox.scrollTop = logBox.scrollHeight;
+}
+
+// ══════════════════════════ 结果显示 ══════════════════════════
+function showResult(result) {
+  if (!result) return;
+  const card = document.getElementById('resultCard');
+  card.style.display = 'block';
+
+  // 硬件模式徽章
+  const hwMode = result.hw_mode || 'CPU多进程';
+  const isGpu = hwMode.includes('GPU');
+  const hwBadge = `<span class="hw-badge ${isGpu ? 'gpu' : 'cpu'}">${isGpu ? '⚡ ' : ''}${hwMode}</span>`;
+
+  document.getElementById('resultMeta').innerHTML =
+    `共识别 ${result.total_count} 条文本，去重后保留 ${result.unique_count} 条${hwBadge}`;
+
+  const btns = document.getElementById('downloadBtns');
+  btns.innerHTML = '';
+
+  // ── 成功文件列表 ──
+  const successFiles = (result.file_xlsx || []);
+  const failedFiles = result.failed_files || [];
+
+  // 结果目录提示（优先用路径）
+  if (result.result_dir) {
+    const dirTip = document.createElement('div');
+    dirTip.className = 'result-dir-tip';
+    dirTip.innerHTML = `📁 结果文件夹（直接打开即可查看）：<div class="tip-path">${escapeHtml(result.result_dir)}</div>`;
+    btns.appendChild(dirTip);
+  }
+
+  // Excel / 压缩包下载区
+  if (successFiles.length > 0) {
+    const xlsxWrap = document.createElement('div');
+    xlsxWrap.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;align-items:center;width:100%;margin:8px 0 4px;';
+
+    const zipA = document.createElement('a');
+    zipA.href = `/download/${currentTaskId}/folder_zip`;
+    zipA.className = 'btn-dl btn-dl-excel';
+    zipA.textContent = '📦 打包下载全部结果';
+    zipA.download = '';
+    xlsxWrap.appendChild(zipA);
+
+    const sep = document.createElement('span');
+    sep.style.cssText = 'color:#ccc;font-size:12px;';
+    sep.textContent = '或单独下载：';
+    xlsxWrap.appendChild(sep);
+
+    successFiles.forEach(entry => {
+      const a = document.createElement('a');
+      a.href = `/download-xlsx/${currentTaskId}/${encodeURIComponent(entry.download_name)}`;
+      a.className = 'btn-dl btn-dl-excel';
+      a.textContent = `📊 ${entry.filename === '汇总（全局去重）' ? '汇总' : entry.filename}`;
+      a.title = `下载 ${entry.download_name}`;
+      a.download = '';
+      xlsxWrap.appendChild(a);
+    });
+    btns.appendChild(xlsxWrap);
+  }
+
+  // 其他格式
+  const otherWrap = document.createElement('div');
+  otherWrap.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;';
+  const fmtLabels = { 'txt': '📄 TXT', 'md': '📝 Markdown', 'json': '🗂 JSON' };
+  Object.entries(fmtLabels).forEach(([fmt, label]) => {
+    const a = document.createElement('a');
+    a.href = `/download/${currentTaskId}/${fmt}`;
+    a.className = 'btn-dl';
+    a.textContent = label;
+    a.download = '';
+    otherWrap.appendChild(a);
+  });
+  btns.appendChild(otherWrap);
+
+  // ── 失败文件提示 ──
+  if (failedFiles.length > 0) {
+    const failTip = document.createElement('div');
+    failTip.className = 'error-folder-tip';
+    failTip.style.display = 'block';
+    failTip.innerHTML =
+      `⚠️ ${failedFiles.length} 个视频处理失败，已复制到 errors/ 子文件夹，可重新发起处理：` +
+      `<div class="tip-path">${escapeHtml(result.error_dir || (result.result_dir + '/errors'))}</div>`;
+
+    const failList = document.createElement('div');
+    failList.style.cssText = 'margin-top:8px;display:flex;flex-direction:column;gap:4px;';
+    failedFiles.forEach(f => {
+      const row = document.createElement('div');
+      row.className = 'result-fail-row';
+      row.innerHTML = `
+        <div style="flex:1;min-width:0;">
+          <div class="result-fail-name">✗ ${escapeHtml(f.filename)}</div>
+          <div class="result-fail-err">${escapeHtml(f.error || '未知错误')}</div>
+        </div>`;
+      failList.appendChild(row);
+    });
+    failTip.appendChild(failList);
+    btns.appendChild(failTip);
+  }
+
+  // ── 识别文本列表 ──
+  const list = document.getElementById('resultList');
+  list.innerHTML = '';
+  if (!result.texts || result.texts.length === 0) {
+    list.innerHTML = '<li class="empty-state">未识别到任何文字内容</li>';
+    card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    return;
+  }
+  result.texts.forEach((text, i) => {
+    const li = document.createElement('li');
+    li.innerHTML = `<span class="idx">${i+1}</span><span class="text-content">${escapeHtml(text)}</span>`;
+    list.appendChild(li);
+  });
+  card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+// ══════════════════════════ 工具函数 ══════════════════════════
+function resetAll() {
+  if (pollTimer) clearInterval(pollTimer);
+  if (currentTaskId) fetch(`/task/${currentTaskId}`, { method: 'DELETE' }).catch(() => {});
+  currentTaskId = null;
+  selectedFile = null;
+  document.getElementById('fileInput').value = '';
+  document.getElementById('fileSelected').style.display = 'none';
+  document.getElementById('startBtn').disabled = true;
+  document.getElementById('localStartBtn').disabled = selectedPaths.size === 0;
+  document.getElementById('progressCard').style.display = 'none';
+  document.getElementById('progressSummary').style.display = 'none';
+  document.getElementById('fileProgressList').innerHTML = '';
+  document.getElementById('resultCard').style.display = 'none';
+  setStatusBadge('processing', '处理中');
+}
+
+function formatBytes(bytes) {
+  if (bytes < 1024) return bytes + ' B';
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+  return (bytes / 1024 / 1024).toFixed(1) + ' MB';
+}
+
+function escapeHtml(str) {
+  return str.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+</script>
+</body>
+</html>

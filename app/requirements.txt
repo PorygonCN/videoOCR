@@ -1,0 +1,13 @@
+# 此项目使用项目内置的 Python 3.10（deps/python310/ 目录）
+# 系统 Python（如3.14）不兼容 PaddleOCR，请勿直接 pip install -r requirements.txt
+# 依赖已预装在 deps/python310/Lib/site-packages/ 中
+
+# ---- 以下为版本记录，仅供参考 ----
+fastapi>=0.111.0
+uvicorn[standard]>=0.30.0
+paddlepaddle==2.6.2
+paddleocr==2.7.3
+Pillow>=10.0.0
+python-multipart>=0.0.9
+numpy<2.0
+opencv-python-headless==4.8.1.78
