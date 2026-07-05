@@ -95,8 +95,33 @@ def _detect_gpu() -> dict:
         if not paddle.device.is_compiled_with_cuda():
             return {"available": False, "reason": "PaddlePaddle 未编译 CUDA 支持（当前为 CPU 版）", "fallback": "cpu"}
 
-        # 尝试设置 GPU 并做一次小运算
+        # 尝试设置 GPU
         paddle.device.set_device("gpu:0")
+
+        # ── 提前检查 compute capability，拦截 PaddlePaddle 不支持的架构 ──
+        # PaddlePaddle 官方 wheel 目前最高支持 sm_90（Hopper），
+        # Blackwell（sm_120 / compute capability 12.0，RTX 50 系列）不支持。
+        # 该错误在 Paddle 中只是 Warning 不会抛异常，但实际推理会失败，
+        # 所以必须在这里主动检测并拦截。
+        try:
+            props = paddle.device.get_device_properties("gpu:0")
+            cc_major = getattr(props, "major", 0)
+            cc_minor = getattr(props, "minor", 0)
+            cc = cc_major * 10 + cc_minor
+            if cc >= 120:
+                # 获取 GPU 名称用于提示
+                gpu_name = getattr(props, "name", None) or "Unknown GPU"
+                paddle.device.set_device("cpu")  # 回退 CPU
+                return {
+                    "available": False,
+                    "reason": f"GPU 架构过新不支持：{gpu_name}（compute capability {cc_major}.{cc_minor}），"
+                              f"PaddlePaddle 目前不支持 Blackwell（sm_120），请使用 CPU 模式",
+                    "fallback": "cpu",
+                }
+        except Exception:
+            pass  # 获取不到属性就跳过，继续后面的运算验证
+
+        # 做一次稍大的运算验证（卷积类操作更容易触发不支持的内核报错）
         t = paddle.randn([4, 4])
         _ = paddle.matmul(t, t)
 
@@ -618,8 +643,20 @@ def _process_single_video_worker(
         try:
             import paddle
             paddle.device.set_device("gpu:0")
-            _ = paddle.randn([2, 2])  # 验证 GPU 可用
-            print(f"[Worker] GPU 验证通过，使用 GPU 进行 OCR")
+            # 检查 compute capability，拦截不支持的架构（如 Blackwell sm_120）
+            try:
+                props = paddle.device.get_device_properties("gpu:0")
+                cc = getattr(props, "major", 0) * 10 + getattr(props, "minor", 0)
+                if cc >= 120:
+                    actual_gpu = False
+                    print(f"[Worker] GPU 架构 sm_{cc} 不被 PaddlePaddle 支持，回退到 CPU")
+                    paddle.device.set_device("cpu")
+                else:
+                    _ = paddle.randn([2, 2])  # 验证 GPU 可用
+                    print(f"[Worker] GPU 验证通过，使用 GPU 进行 OCR")
+            except Exception:
+                _ = paddle.randn([2, 2])  # 获取属性失败则仅做运算验证
+                print(f"[Worker] GPU 验证通过，使用 GPU 进行 OCR")
         except Exception as e:
             actual_gpu = False
             print(f"[Worker] GPU 不可用（{e}），回退到 CPU")
@@ -791,8 +828,20 @@ def _process_single_video_batch_worker(
     try:
         import paddle
         paddle.device.set_device("gpu:0")
-        _ = paddle.randn([2, 2])  # 验证 GPU 可用
-        print(f"[BatchWorker] GPU 验证通过，使用 GPU 批量推理")
+        # 检查 compute capability，拦截不支持的架构（如 Blackwell sm_120）
+        try:
+            props = paddle.device.get_device_properties("gpu:0")
+            cc = getattr(props, "major", 0) * 10 + getattr(props, "minor", 0)
+            if cc >= 120:
+                actual_gpu = False
+                print(f"[BatchWorker] GPU 架构 sm_{cc} 不被 PaddlePaddle 支持，回退到 CPU")
+                paddle.device.set_device("cpu")
+            else:
+                _ = paddle.randn([2, 2])  # 验证 GPU 可用
+                print(f"[BatchWorker] GPU 验证通过，使用 GPU 批量推理")
+        except Exception:
+            _ = paddle.randn([2, 2])  # 获取属性失败则仅做运算验证
+            print(f"[BatchWorker] GPU 验证通过，使用 GPU 批量推理")
     except Exception as e:
         actual_gpu = False
         print(f"[BatchWorker] GPU 不可用（{e}），回退到 CPU")

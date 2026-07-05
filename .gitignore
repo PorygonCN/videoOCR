@@ -1,24 +1,13 @@
-# ── 依赖（3-4GB，不走版本控制） ──
-deps/
-
 # ── 运行时生成的目录 ──
 input/
 output/
 uploads/
 
-# ── Python 缓存 ──
-__pycache__/
-*.pyc
-*.pyo
-
-# ── PyInstaller 打包产物 ──
-build/
-dist/
-*.spec
-
 # ── IDE / 编辑器 ──
 .vscode/
 .idea/
+
+deps
 
 # ── OS 生成文件 ──
 Thumbs.db

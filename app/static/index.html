@@ -275,17 +275,18 @@ body {
 }
 .script-params input[type=number]:focus,
 .script-params select:focus { border-color: #185FA5; }
-.script-params .sp-toggle {
+/* ── 通用开关样式（script-params 和 hw-panel 共用）── */
+.sp-toggle {
   position: relative; width: 36px; height: 20px;
   background: #e5e5e4; border-radius: 10px; cursor: pointer; transition: background 0.2s;
 }
-.script-params .sp-toggle.active { background: #185FA5; }
-.script-params .sp-toggle::after {
+.sp-toggle.active { background: #185FA5; }
+.sp-toggle::after {
   content: ''; position: absolute; top: 2px; left: 2px;
   width: 16px; height: 16px; background: #fff; border-radius: 50%;
   transition: transform 0.2s;
 }
-.script-params .sp-toggle.active::after { transform: translateX(16px); }
+.sp-toggle.active::after { transform: translateX(16px); }
 .script-desc {
   font-size: 11px; color: #888; margin-top: 2px; padding: 4px 0;
 }
@@ -414,7 +415,7 @@ body {
           <div class="sp-toggle" id="hwToggle" onclick="onHwToggle()" data-key="use_gpu"></div>
           <span class="hw-sub">需要 NVIDIA GPU + CUDA</span>
         </div>
-        <div id="hwAdvanced" style="display:none; display:flex; flex-direction:column; gap:6px;">
+        <div id="hwAdvanced" style="display:none; flex-direction:column; gap:6px;">
           <div class="hw-row" id="hwBatchRow" style="display:none">
             <label>批量推理（方案B）</label>
             <div class="sp-toggle" id="hwBatchToggle" onclick="onHwBatchToggle()"></div>
@@ -560,21 +561,19 @@ async function checkGpuStatus() {
     const info = await res.json();
     if (info.available) {
       statusEl.className = 'hw-status ok';
-      statusEl.textContent = `GPU 可用: ${info.name || 'GPU'}  cuDNN: ${info.cudnn ? '已安装' : '未检测到'}`;
-      // GPU 可用时自动开启硬件加速开关
-      const toggle = document.getElementById('hwToggle');
-      if (!toggle.classList.contains('active')) {
-        toggle.classList.add('active');
-      }
-      document.getElementById('hwAdvanced').style.display = 'flex';
+      statusEl.textContent = `GPU 可用: ${info.name || 'GPU'}  cuDNN: ${info.cudnn ? '已安装' : '未检测到'}（可手动开启加速）`;
+      // 仅标记 GPU 可用，不自动开启开关，由用户自行决定
+      window._gpuAvailable = true;
       document.getElementById('hwBatchRow').style.display = 'flex';
     } else {
       statusEl.className = 'hw-status fail';
-      statusEl.textContent = `GPU 不可用: ${info.reason || '未知'}，处理时将自动回退到 CPU`;
+      statusEl.textContent = `GPU 不可用: ${info.reason || '未知'}，将使用 CPU 处理`;
+      window._gpuAvailable = false;
     }
   } catch (e) {
     statusEl.className = 'hw-status fail';
     statusEl.textContent = '检测失败，将使用 CPU 处理';
+    window._gpuAvailable = false;
   }
 }
 
