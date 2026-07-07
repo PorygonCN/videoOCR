@@ -285,7 +285,7 @@ async def process_local(payload: dict = Body(...)):
     script_params = payload.get("script_params", {})
     use_gpu = bool(payload.get("use_gpu", False))
     use_batch = bool(payload.get("use_batch", False))
-    max_workers = int(payload.get("max_workers", 2))
+    max_workers = max(1, min(int(payload.get("max_workers", 8)), 16))
 
     if not paths:
         raise HTTPException(status_code=400, detail="paths 不能为空")
@@ -398,9 +398,10 @@ async def process_video(
     script_params: str = "",
     use_gpu: bool = False,
     use_batch: bool = False,
-    max_workers: int = 2,
+    max_workers: int = 8,
 ):
     """启动视频处理（异步），返回任务已接受"""
+    max_workers = max(1, min(max_workers, 16))
     if task_id not in _task_store:
         raise HTTPException(status_code=404, detail="任务不存在")
 
@@ -448,7 +449,7 @@ async def _do_process_multi(
     script_params: dict = None,
     use_gpu: bool = False,
     use_batch: bool = False,
-    max_workers: int = 2,
+    max_workers: int = 8,
     resume: bool = False,
 ):
     """
@@ -459,6 +460,7 @@ async def _do_process_multi(
     - resume=True 时跳过已完成的文件，只处理未完成的。
     - 全局去重/保存结果失败不影响各文件的独立结果（错误隔离）。
     """
+    max_workers = max(1, min(max_workers, 16))
     task = _task_store[task_id]
 
     def log(msg: str):
@@ -478,17 +480,26 @@ async def _do_process_multi(
         if resume:
             completed = task_db.get_completed_files(task_id)
             for f in completed:
-                per_file_results.append({
+                file_res = {
                     "filename": f["filename"],
                     "video_path": f["video_path"],
                     "texts_raw": f.get("texts_raw") or [],
                     "texts_unique": f.get("texts_unique") or [],
+                }
+                per_file_results.append({
+                    **file_res,
                     "frame_count": f.get("total_frames", 0),
                     "raw_count": f.get("raw_count", 0),
                     "unique_count": f.get("unique_count", 0),
                 })
                 all_raw_texts.extend(f.get("texts_raw") or [])
                 log(f"[恢复] 跳过已完成的文件: {f['filename']}（{f.get('raw_count',0)} 条）")
+
+                # ── 确保已完成文件的输出也在磁盘上（断点恢复时兜底保存）──
+                stem = os.path.splitext(f["filename"])[0]
+                if not os.path.exists(os.path.join(result_dir, f"{stem}_ocr.txt")):
+                    _save_single_file_result(task_id, file_res)
+                    log(f"[恢复] 补充保存: {f['filename']}")
 
             # 只处理未完成的文件（保留原始 file_idx）
             pending = task_db.get_pending_files(task_id)
@@ -654,7 +665,7 @@ async def _process_multiproc(
     log,
     task: dict,
     use_gpu: bool = False,
-    max_workers: int = 2,
+    max_workers: int = 8,
 ):
     """
     方案A：每个视频文件在独立线程中处理，失败自动重试最多3次。
@@ -704,6 +715,16 @@ async def _process_multiproc(
                     )
                     task_db.update_task(task_id, files_done=task["files_done"])
 
+                    # ── 立即保存该视频的结果文件到磁盘（txt + xlsx）──
+                    file_result = {
+                        "filename": fname,
+                        "video_path": video_path,
+                        "texts_raw": result["texts_raw"],
+                        "texts_unique": result["texts_unique"],
+                    }
+                    await loop.run_in_executor(None, _save_single_file_result, task_id, file_result)
+                    log(f"  [{file_idx+1}/{total_files}] {fname} 结果已保存到磁盘")
+
                     # 标记文件完成
                     fp = task.setdefault("file_progress", {}).get(fname, {})
                     fp["status"] = "done"
@@ -711,12 +732,7 @@ async def _process_multiproc(
                     fp["unique_count"] = result.get("unique_count", 0)
                     task["file_progress"][fname] = fp
 
-                    return {
-                        "filename": fname,
-                        "video_path": video_path,
-                        "texts_raw": result["texts_raw"],
-                        "texts_unique": result["texts_unique"],
-                    }
+                    return file_result
                 except Exception as e:
                     last_error = e
                     log(f"[{file_idx+1}/{total_files}] {fname} 第 {attempt} 次失败: {e}")
@@ -911,18 +927,23 @@ async def _process_batch_gpu(
                 )
                 task_db.update_task(task_id, files_done=task["files_done"])
 
+                # ── 立即保存该视频的结果文件到磁盘（txt + xlsx）──
+                file_result = {
+                    "filename": fname,
+                    "video_path": video_path,
+                    "texts_raw": result["texts_raw"],
+                    "texts_unique": result["texts_unique"],
+                }
+                await loop.run_in_executor(None, _save_single_file_result, task_id, file_result)
+                log(f"  [{file_idx+1}/{total_files}] {fname} 结果已保存到磁盘")
+
                 fp = task.setdefault("file_progress", {}).get(fname, {})
                 fp["status"] = "done"
                 fp["raw_count"] = result.get("raw_count", 0)
                 fp["unique_count"] = result.get("unique_count", 0)
                 task["file_progress"][fname] = fp
 
-                return {
-                    "filename": fname,
-                    "video_path": video_path,
-                    "texts_raw": result["texts_raw"],
-                    "texts_unique": result["texts_unique"],
-                }
+                return file_result
             except Exception as e:
                 last_error = e
                 log(f"[{file_idx+1}/{total_files}] {fname} 第 {attempt} 次失败: {e}")
@@ -1121,6 +1142,82 @@ def _ocr_single_frame(ocr, frame_path: str) -> list:
         return []
 
 
+def _save_single_file_result(task_id: str, file_result: dict):
+    """
+    单个视频完成后立即保存结果到磁盘（txt + xlsx）。
+    即使后续任务崩溃/中断，已完成的视频结果不会丢失。
+    保存路径：output/{task_id}/{stem}_ocr.txt  和  {stem}_ocr.xlsx
+    """
+    if file_result.get("error"):
+        return  # 失败文件不保存
+
+    result_dir = os.path.join(OUTPUT_DIR, task_id)
+    os.makedirs(result_dir, exist_ok=True)
+
+    fname = file_result["filename"]
+    stem = os.path.splitext(fname)[0]
+    texts = file_result.get("texts_unique", [])
+
+    # ── TXT ──
+    txt_path = os.path.join(result_dir, f"{stem}_ocr.txt")
+    try:
+        with open(txt_path, "w", encoding="utf-8") as f:
+            f.write(format_output(texts, include_index=True))
+    except Exception as e:
+        print(f"[警告] 保存 {stem}_ocr.txt 失败: {e}")
+
+    # ── XLSX ──
+    try:
+        from openpyxl import Workbook
+        wb = Workbook()
+        wb.remove(wb.active)
+        _make_ocr_sheet(wb, stem[:31], texts)
+        xlsx_path = os.path.join(result_dir, f"{stem}_ocr.xlsx")
+        wb.save(xlsx_path)
+    except Exception as e:
+        print(f"[警告] 保存 {stem}_ocr.xlsx 失败: {e}")
+        traceback.print_exc()
+
+
+def _make_ocr_sheet(wb, sheet_title: str, texts: list, error_msg: str = None):
+    """在 Workbook 中创建一个 OCR 结果 sheet（通用函数，_save_results 和 _save_single_file_result 共用）"""
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+
+    header_font = Font(bold=True, color="FFFFFF", size=11)
+    header_fill = PatternFill(fill_type="solid", fgColor="185FA5")
+    header_align = Alignment(horizontal="center", vertical="center")
+    thin = Side(style="thin", color="CCCCCC")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    ws = wb.create_sheet(title=sheet_title)
+    ws.append(["序号", "识别文字内容"])
+    for col_idx in range(1, 3):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.alignment = header_align
+        cell.border = border
+    ws.column_dimensions["A"].width = 8
+    ws.column_dimensions["B"].width = 80
+    ws.row_dimensions[1].height = 22
+    ws.freeze_panes = "A2"
+
+    if not texts:
+        ws.append(["—", error_msg or "未识别到任何内容"])
+        ws.cell(row=2, column=2).font = Font(color="AAAAAA", italic=True)
+    else:
+        for i, text in enumerate(texts, 1):
+            ws.append([i, text])
+            ws.cell(row=i+1, column=1).alignment = Alignment(horizontal="center", vertical="top")
+            c = ws.cell(row=i+1, column=2)
+            c.alignment = Alignment(wrap_text=True, vertical="top")
+            if i % 2 == 0:
+                fill = PatternFill(fill_type="solid", fgColor="F5F5F4")
+                c.fill = fill
+                ws.cell(row=i+1, column=1).fill = fill
+    return ws
+
+
 def _save_results(all_unique_texts: list, per_file_results: list, task_id: str) -> list:
     """
     所有结果保存到 output/{task_id}/ 子文件夹。
@@ -1162,53 +1259,18 @@ def _save_results(all_unique_texts: list, per_file_results: list, task_id: str) 
     xlsx_file_map = []
     try:
         from openpyxl import Workbook
-        from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 
-        def _make_wb_sheet(wb, sheet_title, texts, error_msg=None):
-            header_font = Font(bold=True, color="FFFFFF", size=11)
-            header_fill = PatternFill(fill_type="solid", fgColor="185FA5")
-            header_align = Alignment(horizontal="center", vertical="center")
-            thin = Side(style="thin", color="CCCCCC")
-            border = Border(left=thin, right=thin, top=thin, bottom=thin)
-
-            ws = wb.create_sheet(title=sheet_title)
-            ws.append(["序号", "识别文字内容"])
-            for col_idx in range(1, 3):
-                cell = ws.cell(row=1, column=col_idx)
-                cell.font = header_font
-                cell.fill = header_fill
-                cell.alignment = header_align
-                cell.border = border
-            ws.column_dimensions["A"].width = 8
-            ws.column_dimensions["B"].width = 80
-            ws.row_dimensions[1].height = 22
-            ws.freeze_panes = "A2"
-
-            if not texts:
-                ws.append(["—", error_msg or "未识别到任何内容"])
-                ws.cell(row=2, column=2).font = Font(color="AAAAAA", italic=True)
-            else:
-                for i, text in enumerate(texts, 1):
-                    ws.append([i, text])
-                    ws.cell(row=i+1, column=1).alignment = Alignment(horizontal="center", vertical="top")
-                    c = ws.cell(row=i+1, column=2)
-                    c.alignment = Alignment(wrap_text=True, vertical="top")
-                    if i % 2 == 0:
-                        fill = PatternFill(fill_type="solid", fgColor="F5F5F4")
-                        c.fill = fill
-                        ws.cell(row=i+1, column=1).fill = fill
-            return ws
-
+        # 单文件 xlsx（每完成一个视频就实时保存了，这里做兜底覆盖，无害）
         for file_result in per_file_results:
             if file_result.get("error"):
-                continue  # 失败的文件不生成 xlsx
+                continue
             fname = file_result["filename"]
             stem = os.path.splitext(fname)[0]
             texts = file_result.get("texts_unique", [])
 
             wb = Workbook()
             wb.remove(wb.active)
-            _make_wb_sheet(wb, stem[:31], texts)
+            _make_ocr_sheet(wb, stem[:31], texts)
 
             download_name = f"{stem}_ocr.xlsx"
             wb.save(os.path.join(result_dir, download_name))
@@ -1217,7 +1279,7 @@ def _save_results(all_unique_texts: list, per_file_results: list, task_id: str) 
         if len([r for r in per_file_results if not r.get("error")]) > 1:
             wb_summary = Workbook()
             wb_summary.remove(wb_summary.active)
-            _make_wb_sheet(wb_summary, "汇总", all_unique_texts)
+            _make_ocr_sheet(wb_summary, "汇总", all_unique_texts)
             summary_name = "汇总_ocr.xlsx"
             wb_summary.save(os.path.join(result_dir, summary_name))
             xlsx_file_map.insert(0, {"filename": "汇总（全局去重）", "download_name": summary_name})
@@ -1290,7 +1352,7 @@ async def resume_task(task_id: str):
     script_params = params.get("script_params", {})
     use_gpu = bool(params.get("use_gpu", False))
     use_batch = bool(params.get("use_batch", False))
-    max_workers = int(params.get("max_workers", 2))
+    max_workers = max(1, min(int(params.get("max_workers", 8)), 16))
 
     task["status"] = "processing"
     task["error"] = None
