@@ -38,7 +38,7 @@ def get_video_duration(video_path: str) -> float:
         "-of", "default=noprint_wrappers=1:nokey=1",
         video_path
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace')
     try:
         return float(result.stdout.strip())
     except Exception:
@@ -67,7 +67,7 @@ def extract_frames(
         frame_pattern
     ]
 
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace')
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg 抽帧失败: {proc.stderr}")
 

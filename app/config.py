@@ -16,6 +16,7 @@ OUTPUT_DIR = os.path.join(BASE_DIR, "output")
 STATIC_DIR = os.path.join(APP_DIR, "static")
 INPUT_DIR  = os.path.join(BASE_DIR, "input")
 SCRIPTS_DIR = os.path.join(APP_DIR, "scripts")
+DB_PATH = os.path.join(BASE_DIR, "data", "tasks.db")
 
 # 抽帧参数：每秒取1帧（可调整）
 FRAME_INTERVAL = 1  # 秒
@@ -31,3 +32,4 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 os.makedirs(INPUT_DIR,  exist_ok=True)
 os.makedirs(SCRIPTS_DIR, exist_ok=True)
+os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)

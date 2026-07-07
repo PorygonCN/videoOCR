@@ -57,17 +57,18 @@ from fastapi import FastAPI, File, UploadFile, HTTPException, Form, Body
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.config import UPLOAD_DIR, OUTPUT_DIR, STATIC_DIR, INPUT_DIR, SCRIPTS_DIR, FRAME_INTERVAL, DEDUP_THRESHOLD, ALLOWED_EXTENSIONS
+from app.config import UPLOAD_DIR, OUTPUT_DIR, STATIC_DIR, INPUT_DIR, SCRIPTS_DIR, FRAME_INTERVAL, DEDUP_THRESHOLD, ALLOWED_EXTENSIONS, DB_PATH
 from app.extractor import extract_frames, get_video_duration
 from app.deduplicator import deduplicate_texts, format_output, clean_text
 from app.scripts._base import list_scripts, run_script
+from app import task_db
 
 app = FastAPI(title="视频OCR提取工具")
 
 # 挂载静态文件
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
-# 全局任务状态存储（简单内存存储，生产可换Redis）
+# 全局任务状态存储（内存缓存层，SQLite 为持久化层）
 _task_store: dict = {}
 
 # 线程安全的进度更新辅助函数
@@ -78,6 +79,39 @@ def _update_task_progress(task_id: str, **kwargs):
         return
     for k, v in kwargs.items():
         task[k] = v
+
+
+@app.on_event("startup")
+async def _startup():
+    """初始化数据库 + 恢复中断任务"""
+    task_db.init_db(DB_PATH)
+    # 把中断任务加载到内存缓存
+    for t in task_db.get_interrupted_tasks():
+        tid = t["task_id"]
+        _task_store[tid] = {
+            "status": "interrupted",
+            "progress": t.get("progress", 0),
+            "total": t.get("total", 0),
+            "files_done": t.get("files_done", 0),
+            "files_total": t.get("files_total", 0),
+            "logs": [f"[系统] 任务在上次运行中被中断，可点击「恢复」继续处理未完成的文件"],
+            "result": t.get("result"),
+            "error": None,
+            "filename": t.get("filename", ""),
+            "is_local": bool(t.get("is_local", 1)),
+            "params": t.get("params", {}),
+            "file_progress": {},
+        }
+        # 加载文件进度到内存
+        for f in task_db.get_all_files(tid):
+            _task_store[tid]["file_progress"][f["filename"]] = {
+                "status": "interrupted" if f["status"] not in ("done",) else "done",
+                "total_frames": f.get("total_frames", 0),
+                "frames_done": f.get("frames_done", 0),
+                "raw_count": f.get("raw_count", 0),
+                "unique_count": f.get("unique_count", 0),
+            }
+    print(f"[启动] 已加载 {len(_task_store)} 个中断任务，可恢复")
 
 
 # ───────────────────────────── GPU / 硬件加速检测 ─────────────────────────────
@@ -130,7 +164,7 @@ def _detect_gpu() -> dict:
             import subprocess
             r = subprocess.run(
                 ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
-                capture_output=True, text=True, timeout=5
+                capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=5
             )
             gpu_name = r.stdout.strip().split("\n")[0] if r.returncode == 0 else "Unknown GPU"
         except Exception:
@@ -275,6 +309,18 @@ async def process_local(payload: dict = Body(...)):
         raise HTTPException(status_code=400, detail="未找到有效视频文件")
 
     task_id = str(uuid.uuid4())
+
+    # 持久化到 SQLite
+    params_dict = {
+        "interval": interval, "threshold": threshold,
+        "script_id": script_id, "script_params": script_params,
+        "use_gpu": use_gpu, "use_batch": use_batch, "max_workers": max_workers,
+        "video_paths": video_paths,
+    }
+    task_db.create_task(task_id, video_paths, params_dict,
+                        os.path.basename(video_paths[0]) if len(video_paths) == 1 else f"批量{len(video_paths)}个文件",
+                        is_local=True)
+
     _task_store[task_id] = {
         "status": "pending",
         "progress": 0,
@@ -286,9 +332,15 @@ async def process_local(payload: dict = Body(...)):
         "video_paths": video_paths,
         "filename": os.path.basename(video_paths[0]) if len(video_paths) == 1 else f"批量{len(video_paths)}个文件",
         "is_local": True,
+        "params": params_dict,
+        "file_progress": {},
+        "files_done": 0,
+        "files_total": len(video_paths),
+        "current_files": [],
     }
 
     _task_store[task_id]["status"] = "processing"
+    task_db.update_task(task_id, status="processing")
     asyncio.create_task(_do_process_multi(
         task_id, video_paths, interval, threshold,
         script_id, script_params,
@@ -325,7 +377,14 @@ async def upload_video(file: UploadFile = File(...)):
         "video_paths": [save_path],
         "filename": file.filename,
         "is_local": False,
+        "params": {},
+        "file_progress": {},
+        "files_done": 0,
+        "files_total": 1,
+        "current_files": [],
     }
+
+    task_db.create_task(task_id, [save_path], {}, file.filename, is_local=False)
 
     return {"task_id": task_id, "filename": file.filename}
 
@@ -358,6 +417,18 @@ async def process_video(
 
     task["status"] = "processing"
     video_paths = task.get("video_paths") or [task["video_path"]]
+
+    # 持久化参数和状态
+    params_dict = {
+        "interval": interval, "threshold": threshold,
+        "script_id": script_id, "script_params": s_params,
+        "use_gpu": use_gpu, "use_batch": use_batch, "max_workers": max_workers,
+        "video_paths": video_paths,
+    }
+    task["params"] = params_dict
+    task["files_total"] = len(video_paths)
+    task_db.update_task(task_id, status="processing", params=params_dict, files_total=len(video_paths))
+
     asyncio.create_task(_do_process_multi(
         task_id, video_paths, interval, threshold,
         script_id or None, s_params,
@@ -378,12 +449,15 @@ async def _do_process_multi(
     use_gpu: bool = False,
     use_batch: bool = False,
     max_workers: int = 2,
+    resume: bool = False,
 ):
     """
     多文件批量处理主流程：
     - 方案A（默认）：多进程，每个视频独立进程处理，支持错误重试
     - 方案B：GPU 批量帧推理（use_batch=True 且 GPU 可用时启用），单进程批量
-    失败视频移到 output/{task_id}/errors/ 方便重新处理。
+    - 失败视频移到 output/{task_id}/errors/ 方便重新处理。
+    - resume=True 时跳过已完成的文件，只处理未完成的。
+    - 全局去重/保存结果失败不影响各文件的独立结果（错误隔离）。
     """
     task = _task_store[task_id]
 
@@ -400,11 +474,42 @@ async def _do_process_multi(
     error_dir = os.path.join(result_dir, "errors")
 
     try:
+        # ── 恢复模式：加载已完成的文件结果，只处理未完成的 ──
+        if resume:
+            completed = task_db.get_completed_files(task_id)
+            for f in completed:
+                per_file_results.append({
+                    "filename": f["filename"],
+                    "video_path": f["video_path"],
+                    "texts_raw": f.get("texts_raw") or [],
+                    "texts_unique": f.get("texts_unique") or [],
+                    "frame_count": f.get("total_frames", 0),
+                    "raw_count": f.get("raw_count", 0),
+                    "unique_count": f.get("unique_count", 0),
+                })
+                all_raw_texts.extend(f.get("texts_raw") or [])
+                log(f"[恢复] 跳过已完成的文件: {f['filename']}（{f.get('raw_count',0)} 条）")
+
+            # 只处理未完成的文件（保留原始 file_idx）
+            pending = task_db.get_pending_files(task_id)
+            file_entries = [(f["file_idx"], f["video_path"]) for f in pending]
+            if not file_entries:
+                log("[恢复] 所有文件均已完成，直接生成汇总结果")
+                task["files_done"] = len(per_file_results)
+                task["files_total"] = len(per_file_results)
+                task_db.update_task(task_id, files_done=len(per_file_results), files_total=len(per_file_results))
+                _save_and_finalize(task_id, per_file_results, all_raw_texts, threshold, script_id, script_params, log, result_dir, error_dir, use_batch, use_gpu, task, resume=True)
+                return
+            else:
+                log(f"[恢复] 共 {len(per_file_results)} 个文件已完成，剩余 {len(file_entries)} 个待处理")
+        else:
+            file_entries = list(enumerate(video_paths))
+
         log(f"共 {len(video_paths)} 个视频文件待处理")
         # 初始化文件级进度跟踪
-        task["file_progress"] = {}
-        task["files_done"] = 0
-        task["files_total"] = len(video_paths)
+        task["file_progress"] = task.get("file_progress", {})
+        task["files_done"] = task.get("files_done", 0)
+        task["files_total"] = task.get("files_total", 0) or len(video_paths)
         task["current_files"] = []
 
         # ── 判断实际运行模式 ──
@@ -430,100 +535,120 @@ async def _do_process_multi(
         # ── 方案B：GPU 批量推理 ──
         if actual_use_batch and actual_use_gpu:
             log("=== 方案B：GPU 批量帧推理 ===")
-            per_file_results, failed_videos = await _process_batch_gpu(
-                task_id, video_paths, interval, threshold, log, task
+            new_results, new_failed = await _process_batch_gpu(
+                task_id, file_entries, interval, threshold, log, task
             )
         else:
             # ── 方案A：多进程（每文件独立进程）──
             log(f"=== 方案A：多进程处理（最大并发 {max_workers} 个）===")
-            per_file_results, failed_videos = await _process_multiproc(
-                task_id, video_paths, interval, threshold, log, task,
+            new_results, new_failed = await _process_multiproc(
+                task_id, file_entries, interval, threshold, log, task,
                 use_gpu=actual_use_gpu, max_workers=max_workers
             )
+
+        per_file_results.extend(new_results)
+        failed_videos.extend(new_failed)
 
         # 汇总所有成功文件的原始文本
         for r in per_file_results:
             if not r.get("error"):
                 all_raw_texts.extend(r.get("texts_raw", []))
 
-        # 全局去重
-        log(f"正在全局去重（阈值 {threshold}）...")
-        all_unique_texts = deduplicate_texts(all_raw_texts, threshold=threshold)
-        log(f"全局去重：{len(all_raw_texts)} 条 → {len(all_unique_texts)} 条")
-
-        # ── 后处理脚本（可选）──
-        if script_id:
-            log(f"正在运行后处理脚本: {script_id}...")
-            try:
-                before_count = len(all_unique_texts)
-                all_unique_texts = await asyncio.get_event_loop().run_in_executor(
-                    None, run_script, SCRIPTS_DIR, script_id, all_unique_texts, script_params or {}
-                )
-                log(f"后处理完成：{before_count} 条 → {len(all_unique_texts)} 条")
-
-                for file_result in per_file_results:
-                    if not file_result.get("error"):
-                        file_texts = file_result.get("texts_unique", [])
-                        if file_texts:
-                            file_result["texts_unique"] = await asyncio.get_event_loop().run_in_executor(
-                                None, run_script, SCRIPTS_DIR, script_id, file_texts, script_params or {}
-                            )
-            except Exception as e:
-                log(f"后处理脚本执行出错（已跳过）: {e}")
-
-        # ── 处理失败视频：移到 errors/ 子文件夹 ──
-        failed_info = []
-        if failed_videos:
-            os.makedirs(error_dir, exist_ok=True)
-            for fail in failed_videos:
-                src = fail["video_path"]
-                dst_name = os.path.basename(src)
-                dst = os.path.join(error_dir, dst_name)
-                # 避免重名覆盖
-                if os.path.exists(dst):
-                    stem, ext = os.path.splitext(dst_name)
-                    dst = os.path.join(error_dir, f"{stem}_{uuid.uuid4().hex[:6]}{ext}")
-                try:
-                    shutil.copy2(src, dst)
-                    log(f"  失败视频已复制到 errors/: {dst_name}")
-                except Exception as e:
-                    log(f"  复制失败视频时出错: {e}")
-                failed_info.append({
-                    "filename": fail["filename"],
-                    "error": fail["error"],
-                    "error_path": os.path.relpath(dst, result_dir) if os.path.exists(dst) else None,
-                })
-            log(f"共 {len(failed_videos)} 个视频处理失败，已复制到 {error_dir}")
-
-        # 保存结果
-        xlsx_file_map = _save_results(all_unique_texts, per_file_results, task_id)
-        log(f"结果已保存到: {result_dir}")
-
-        task["result"] = {
-            "unique_count": len(all_unique_texts),
-            "total_count": len(all_raw_texts),
-            "texts": all_unique_texts,
-            "file_count": len(per_file_results),
-            "file_xlsx": xlsx_file_map,
-            "failed_files": failed_info,
-            "result_dir": result_dir,
-            "error_dir": error_dir if failed_info else None,
-            "hw_mode": "GPU批量" if actual_use_batch else ("GPU多进程" if actual_use_gpu else "CPU多进程"),
-        }
-        task["status"] = "done"
+        _save_and_finalize(task_id, per_file_results, all_raw_texts, threshold, script_id, script_params, log, result_dir, error_dir, actual_use_batch, actual_use_gpu, task, resume=resume)
 
     except Exception as e:
         task["status"] = "error"
         task["error"] = str(e)
+        task_db.update_task(task_id, status="error", error=str(e))
         log(f"处理出错: {e}")
         traceback.print_exc()
+
+
+def _save_and_finalize(task_id, per_file_results, all_raw_texts, threshold, script_id, script_params, log, result_dir, error_dir, actual_use_batch, actual_use_gpu, task, resume=False):
+    """全局去重 + 后处理 + 保存结果 + 更新任务状态（错误隔离）"""
+    # ── 全局去重（错误隔离：失败不丢失各文件结果）──
+    try:
+        log(f"正在全局去重（阈值 {threshold}）...")
+        all_unique_texts = deduplicate_texts(all_raw_texts, threshold=threshold)
+        log(f"全局去重：{len(all_raw_texts)} 条 → {len(all_unique_texts)} 条")
+    except Exception as e:
+        log(f"[警告] 全局去重失败（{e}），使用各文件独立去重结果汇总")
+        all_unique_texts = []
+        for r in per_file_results:
+            if not r.get("error"):
+                all_unique_texts.extend(r.get("texts_unique", []))
+
+    # ── 后处理脚本（可选，错误隔离）──
+    if script_id:
+        log(f"正在运行后处理脚本: {script_id}...")
+        try:
+            before_count = len(all_unique_texts)
+            all_unique_texts = run_script(SCRIPTS_DIR, script_id, all_unique_texts, script_params or {})
+            log(f"后处理完成：{before_count} 条 → {len(all_unique_texts)} 条")
+
+            for file_result in per_file_results:
+                if not file_result.get("error"):
+                    file_texts = file_result.get("texts_unique", [])
+                    if file_texts:
+                        file_result["texts_unique"] = run_script(
+                            SCRIPTS_DIR, script_id, file_texts, script_params or {}
+                        )
+        except Exception as e:
+            log(f"后处理脚本执行出错（已跳过）: {e}")
+
+    # ── 处理失败视频：移到 errors/ 子文件夹 ──
+    failed_info = []
+    failed_videos = [r for r in per_file_results if r.get("error")]
+    if failed_videos:
+        os.makedirs(error_dir, exist_ok=True)
+        for fail in failed_videos:
+            src = fail["video_path"]
+            dst_name = os.path.basename(src)
+            dst = os.path.join(error_dir, dst_name)
+            if os.path.exists(dst):
+                stem, ext = os.path.splitext(dst_name)
+                dst = os.path.join(error_dir, f"{stem}_{uuid.uuid4().hex[:6]}{ext}")
+            try:
+                shutil.copy2(src, dst)
+                log(f"  失败视频已复制到 errors/: {dst_name}")
+            except Exception as e:
+                log(f"  复制失败视频时出错: {e}")
+            failed_info.append({
+                "filename": fail["filename"],
+                "error": fail["error"],
+                "error_path": os.path.relpath(dst, result_dir) if os.path.exists(dst) else None,
+            })
+        log(f"共 {len(failed_videos)} 个视频处理失败，已复制到 {error_dir}")
+
+    # ── 保存结果（错误隔离：失败仍标记任务完成，各文件 xlsx 已在 worker 中可选保存）──
+    try:
+        xlsx_file_map = _save_results(all_unique_texts, per_file_results, task_id)
+        log(f"结果已保存到: {result_dir}")
+    except Exception as e:
+        log(f"[警告] 保存汇总结果失败（{e}），但各文件已独立处理完成")
+        xlsx_file_map = []
+
+    result = {
+        "unique_count": len(all_unique_texts),
+        "total_count": len(all_raw_texts),
+        "texts": all_unique_texts,
+        "file_count": len(per_file_results),
+        "file_xlsx": xlsx_file_map,
+        "failed_files": failed_info,
+        "result_dir": result_dir,
+        "error_dir": error_dir if failed_info else None,
+        "hw_mode": "GPU批量" if actual_use_batch else ("GPU多进程" if actual_use_gpu else "CPU多进程"),
+    }
+    task["result"] = result
+    task["status"] = "done"
+    task_db.update_task(task_id, status="done", result=result)
 
 
 # ───────────────────────────── 方案A：多进程 ─────────────────────────────
 
 async def _process_multiproc(
     task_id: str,
-    video_paths: list,
+    file_entries: list,
     interval: float,
     threshold: float,
     log,
@@ -533,6 +658,7 @@ async def _process_multiproc(
 ):
     """
     方案A：每个视频文件在独立线程中处理，失败自动重试最多3次。
+    file_entries: [(file_idx, video_path), ...]
     Worker 会逐帧更新进度到 _task_store，前端轮询即可看到实时进度。
     返回 (per_file_results, failed_videos)
     """
@@ -541,7 +667,7 @@ async def _process_multiproc(
     failed_videos = []
 
     semaphore = asyncio.Semaphore(max_workers)
-    tasks = []
+    total_files = len(file_entries)
 
     async def process_one(file_idx: int, video_path: str):
         async with semaphore:
@@ -551,7 +677,7 @@ async def _process_multiproc(
 
             for attempt in range(1, max_retries + 1):
                 if attempt > 1:
-                    log(f"[{file_idx+1}/{len(video_paths)}] {fname} 第 {attempt} 次重试...")
+                    log(f"[{file_idx+1}/{total_files}] {fname} 第 {attempt} 次重试...")
                     await asyncio.sleep(2)
                 try:
                     # 标记当前文件开始处理
@@ -566,7 +692,17 @@ async def _process_multiproc(
                     )
                     # 成功
                     task["files_done"] = task.get("files_done", 0) + 1
-                    log(f"[{file_idx+1}/{len(video_paths)}] {fname} 完成，识别 {result.get('raw_count',0)} 条，去重后 {result.get('unique_count',0)} 条")
+                    log(f"[{file_idx+1}/{total_files}] {fname} 完成，识别 {result.get('raw_count',0)} 条，去重后 {result.get('unique_count',0)} 条")
+
+                    # 持久化文件结果到 SQLite（断点恢复用）
+                    task_db.update_file(task_id, file_idx,
+                        status="done", total_frames=result.get("frame_count", 0),
+                        raw_count=result.get("raw_count", 0),
+                        unique_count=result.get("unique_count", 0),
+                        texts_raw=result.get("texts_raw", []),
+                        texts_unique=result.get("texts_unique", []),
+                    )
+                    task_db.update_task(task_id, files_done=task["files_done"])
 
                     # 标记文件完成
                     fp = task.setdefault("file_progress", {}).get(fname, {})
@@ -583,7 +719,7 @@ async def _process_multiproc(
                     }
                 except Exception as e:
                     last_error = e
-                    log(f"[{file_idx+1}/{len(video_paths)}] {fname} 第 {attempt} 次失败: {e}")
+                    log(f"[{file_idx+1}/{total_files}] {fname} 第 {attempt} 次失败: {e}")
                     # 标记重试
                     fp = task.setdefault("file_progress", {}).get(fname, {})
                     fp["status"] = "retrying"
@@ -592,11 +728,15 @@ async def _process_multiproc(
 
             # 所有重试均失败
             task["files_done"] = task.get("files_done", 0) + 1
-            log(f"[{file_idx+1}/{len(video_paths)}] {fname} 最终失败（{max_retries} 次重试），已标记为错误")
+            log(f"[{file_idx+1}/{total_files}] {fname} 最终失败（{max_retries} 次重试），已标记为错误")
 
             fp = task.setdefault("file_progress", {}).get(fname, {})
             fp["status"] = "error"
             task["file_progress"][fname] = fp
+
+            # 持久化失败状态
+            task_db.update_file(task_id, file_idx, status="error", error=str(last_error))
+            task_db.update_task(task_id, files_done=task["files_done"])
 
             return {
                 "filename": fname,
@@ -607,7 +747,7 @@ async def _process_multiproc(
             }
 
     # 并发执行所有视频
-    coros = [process_one(i, vp) for i, vp in enumerate(video_paths)]
+    coros = [process_one(fi, vp) for fi, vp in file_entries]
     results = await asyncio.gather(*coros)
 
     for r in results:
@@ -723,7 +863,7 @@ def _process_single_video_worker(
 
 async def _process_batch_gpu(
     task_id: str,
-    video_paths: list,
+    file_entries: list,
     interval: float,
     threshold: float,
     log,
@@ -731,10 +871,12 @@ async def _process_batch_gpu(
 ):
     """
     方案B：单 OCR 实例，所有帧收集后分批推理（batch inference），最大化 GPU 利用率。
+    file_entries: [(file_idx, video_path), ...]
     失败视频同样支持重试3次。
     返回 (per_file_results, failed_videos)
     """
     loop = asyncio.get_event_loop()
+    total_files = len(file_entries)
 
     async def process_one_batch(file_idx: int, video_path: str):
         fname = os.path.basename(video_path)
@@ -743,7 +885,7 @@ async def _process_batch_gpu(
 
         for attempt in range(1, max_retries + 1):
             if attempt > 1:
-                log(f"[{file_idx+1}/{len(video_paths)}] {fname} 第 {attempt} 次重试...")
+                log(f"[{file_idx+1}/{total_files}] {fname} 第 {attempt} 次重试...")
                 await asyncio.sleep(2)
             try:
                 # 标记当前文件开始处理
@@ -757,7 +899,17 @@ async def _process_batch_gpu(
                     video_path, task_id, file_idx, interval, threshold
                 )
                 task["files_done"] = task.get("files_done", 0) + 1
-                log(f"[{file_idx+1}/{len(video_paths)}] {fname} 完成（批量推理），识别 {result.get('raw_count',0)} 条")
+                log(f"[{file_idx+1}/{total_files}] {fname} 完成（批量推理），识别 {result.get('raw_count',0)} 条")
+
+                # 持久化到 SQLite
+                task_db.update_file(task_id, file_idx,
+                    status="done", total_frames=result.get("frame_count", 0),
+                    raw_count=result.get("raw_count", 0),
+                    unique_count=result.get("unique_count", 0),
+                    texts_raw=result.get("texts_raw", []),
+                    texts_unique=result.get("texts_unique", []),
+                )
+                task_db.update_task(task_id, files_done=task["files_done"])
 
                 fp = task.setdefault("file_progress", {}).get(fname, {})
                 fp["status"] = "done"
@@ -773,18 +925,21 @@ async def _process_batch_gpu(
                 }
             except Exception as e:
                 last_error = e
-                log(f"[{file_idx+1}/{len(video_paths)}] {fname} 第 {attempt} 次失败: {e}")
+                log(f"[{file_idx+1}/{total_files}] {fname} 第 {attempt} 次失败: {e}")
                 fp = task.setdefault("file_progress", {}).get(fname, {})
                 fp["status"] = "retrying"
                 fp["attempt"] = attempt + 1
                 task["file_progress"][fname] = fp
 
         task["files_done"] = task.get("files_done", 0) + 1
-        log(f"[{file_idx+1}/{len(video_paths)}] {fname} 最终失败（{max_retries} 次重试），已标记为错误")
+        log(f"[{file_idx+1}/{total_files}] {fname} 最终失败（{max_retries} 次重试），已标记为错误")
 
         fp = task.setdefault("file_progress", {}).get(fname, {})
         fp["status"] = "error"
         task["file_progress"][fname] = fp
+
+        task_db.update_file(task_id, file_idx, status="error", error=str(last_error))
+        task_db.update_task(task_id, files_done=task["files_done"])
 
         return {
             "filename": fname,
@@ -796,8 +951,8 @@ async def _process_batch_gpu(
 
     results = []
     # 方案B 顺序处理各文件（共享GPU，避免显存OOM）
-    for i, vp in enumerate(video_paths):
-        r = await process_one_batch(i, vp)
+    for fi, vp in file_entries:
+        r = await process_one_batch(fi, vp)
         results.append(r)
 
     per_file_results = results
@@ -1076,10 +1231,112 @@ def _save_results(all_unique_texts: list, per_file_results: list, task_id: str) 
 
 # ───────────────────────────── 状态 / 下载 / 清理 ─────────────────────────────
 
+@app.get("/tasks")
+async def list_all_tasks():
+    """返回所有任务列表（含中断的、完成的、错误的）"""
+    # 先从 SQLite 获取，再补充内存中的实时进度
+    db_tasks = task_db.list_tasks()
+    result = []
+    for t in db_tasks:
+        tid = t["task_id"]
+        mem = _task_store.get(tid, {})
+        result.append({
+            "task_id": tid,
+            "status": mem.get("status", t.get("status", "unknown")),
+            "filename": t.get("filename", ""),
+            "files_done": mem.get("files_done", t.get("files_done", 0)),
+            "files_total": mem.get("files_total", t.get("files_total", 0)),
+            "progress": mem.get("progress", t.get("progress", 0)),
+            "total": mem.get("total", t.get("total", 0)),
+            "created_at": t.get("created_at", ""),
+            "error": mem.get("error") or t.get("error"),
+            "is_local": bool(t.get("is_local", 1)),
+        })
+    return {"tasks": result}
+
+
+@app.post("/resume/{task_id}")
+async def resume_task(task_id: str):
+    """恢复中断的任务（跳过已完成的文件，只处理未完成的）"""
+    if task_id not in _task_store:
+        # 从 SQLite 恢复到内存
+        t = task_db.get_task(task_id)
+        if not t:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        _task_store[task_id] = {
+            "status": "interrupted",
+            "progress": t.get("progress", 0),
+            "total": t.get("total", 0),
+            "files_done": t.get("files_done", 0),
+            "files_total": t.get("files_total", 0),
+            "logs": [],
+            "result": t.get("result"),
+            "error": None,
+            "filename": t.get("filename", ""),
+            "is_local": bool(t.get("is_local", 1)),
+            "video_paths": [],
+            "params": t.get("params", {}),
+            "file_progress": {},
+        }
+
+    task = _task_store[task_id]
+    if task["status"] not in ("interrupted", "error"):
+        raise HTTPException(status_code=400, detail=f"任务状态为 {task['status']}，无需恢复")
+
+    params = task.get("params") or {}
+    interval = float(params.get("interval", FRAME_INTERVAL))
+    threshold = float(params.get("threshold", DEDUP_THRESHOLD))
+    script_id = params.get("script_id") or None
+    script_params = params.get("script_params", {})
+    use_gpu = bool(params.get("use_gpu", False))
+    use_batch = bool(params.get("use_batch", False))
+    max_workers = int(params.get("max_workers", 2))
+
+    task["status"] = "processing"
+    task["error"] = None
+    task["logs"].append("[恢复] 开始继续处理未完成的文件...")
+    task_db.update_task(task_id, status="processing", error=None)
+
+    asyncio.create_task(_do_process_multi(
+        task_id, [], interval, threshold,
+        script_id, script_params,
+        use_gpu=use_gpu, use_batch=use_batch, max_workers=max_workers,
+        resume=True
+    ))
+
+    return {"message": "恢复已启动", "task_id": task_id}
+
+
 @app.get("/status/{task_id}")
 async def get_status(task_id: str):
+    # 如果内存中没有，从 SQLite 加载
     if task_id not in _task_store:
-        raise HTTPException(status_code=404, detail="任务不存在")
+        t = task_db.get_task(task_id)
+        if not t:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        # 恢复到内存缓存
+        _task_store[task_id] = {
+            "status": t.get("status", "unknown"),
+            "progress": t.get("progress", 0),
+            "total": t.get("total", 0),
+            "files_done": t.get("files_done", 0),
+            "files_total": t.get("files_total", 0),
+            "logs": [],
+            "result": t.get("result"),
+            "error": t.get("error"),
+            "filename": t.get("filename", ""),
+            "is_local": bool(t.get("is_local", 1)),
+            "file_progress": {},
+        }
+        for f in t.get("files", []):
+            _task_store[task_id]["file_progress"][f["filename"]] = {
+                "status": f.get("status", "pending"),
+                "total_frames": f.get("total_frames", 0),
+                "frames_done": f.get("frames_done", 0),
+                "raw_count": f.get("raw_count", 0),
+                "unique_count": f.get("unique_count", 0),
+            }
+
     task = _task_store[task_id]
 
     # 构建文件级进度列表
@@ -1181,13 +1438,19 @@ async def download_xlsx_by_key(task_id: str, filename: str):
 @app.delete("/task/{task_id}")
 async def delete_task(task_id: str):
     if task_id not in _task_store:
-        raise HTTPException(status_code=404, detail="任务不存在")
-    task = _task_store.pop(task_id)
+        # 也检查 SQLite
+        t = task_db.get_task(task_id)
+        if not t:
+            raise HTTPException(status_code=404, detail="任务不存在")
+    else:
+        task = _task_store.pop(task_id, {})
+        if not task.get("is_local"):
+            video_path = task.get("video_path", "")
+            if video_path and os.path.exists(video_path):
+                os.remove(video_path)
 
-    if not task.get("is_local"):
-        video_path = task.get("video_path", "")
-        if video_path and os.path.exists(video_path):
-            os.remove(video_path)
+    # 清理 SQLite
+    task_db.delete_task(task_id)
 
     result_dir = os.path.join(OUTPUT_DIR, task_id)
     if os.path.isdir(result_dir):
